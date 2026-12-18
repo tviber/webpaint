@@ -40,7 +40,6 @@ img,svg{display:block}
 .icon{width:36px;height:36px;display:inline-grid;place-items:center;padding:0;background:transparent;border-radius:6px;flex:none}
 .icon:not(:disabled):hover{background:var(--hover)}
 .icon.selected{background:#e9efff;border-color:#cedaff;color:#2b51ca}
-.stroke-group select{border:1px solid var(--line);border-radius:6px;background:#fff;height:31px;padding:0 3px 0 6px;font-size:12px}
 .fill-option{width:30px}
 .paired{position:relative;width:40px;height:35px;flex:none}
 .color-current{position:absolute;width:20px;height:20px;padding:0;border:1px solid #a7b2c4;border-radius:6px;background:var(--color)}
@@ -85,7 +84,7 @@ img,svg{display:block}
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{scroll-behavior:auto!important;animation-duration:.01ms!important;transition-duration:.01ms!important}}
 
 :focus-visible{outline:1px solid var(--focus);outline-offset:2px}
-:is(textarea,select,input:not([type=checkbox],[type=radio],[type=range],[type=color],[type=file])):focus{
+:is(textarea,input:not([type=checkbox],[type=radio],[type=range],[type=color],[type=file])):focus{
   border-color:var(--focus);
   box-shadow:0 0 0 2px var(--focus-halo);
   outline:1px solid transparent;
@@ -93,7 +92,7 @@ img,svg{display:block}
 }
 @media(forced-colors:active){
   :focus-visible{outline-color:Highlight}
-  :is(textarea,select,input:not([type=checkbox],[type=radio],[type=range],[type=color],[type=file])):focus{
+  :is(textarea,input:not([type=checkbox],[type=radio],[type=range],[type=color],[type=file])):focus{
     border-color:Highlight;
     outline-color:Highlight;
   }

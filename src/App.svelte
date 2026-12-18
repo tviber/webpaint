@@ -2,9 +2,10 @@
   import { Button } from '@ui-sdk/svelte/button'
   import { Toolbar, ToolbarButton, ToolbarGroup } from '@ui-sdk/svelte/toolbar'
   import { Dialog, DialogBackdrop, DialogClose, DialogContent, DialogDescription, DialogTitle } from '@ui-sdk/svelte/dialog'
-  import { ArrowDownToLine, ArrowRight, BookOpen, Brush, Check, ChevronDown, Clipboard, Crop, Eraser, FileImage, FilePlus, FlipHorizontal2, FlipVertical2, FolderOpen, Image, Minus, PaintBucket, Pencil, Pipette, Plus, Redo2, RotateCcw, RotateCw, ScanLine, Scissors, Square, SquareDashed, Triangle, Type, Undo2, Circle, ZoomIn, Copy, X } from '@lucide/svelte'
+  import { ArrowDownToLine, ArrowRight, BookOpen, Brush, Check, ChevronDown, Clipboard, Crop, Eraser, FileImage, FilePlus, FlipHorizontal2, FlipVertical2, FolderOpen, Hand, Image, Minus, PaintBucket, Pencil, Pipette, Plus, Redo2, RotateCcw, RotateCw, ScanLine, Scissors, Square, SquareDashed, Triangle, Type, Undo2, Circle, ZoomIn, Copy, X } from '@lucide/svelte'
   import PaintCanvas from './lib/paint/PaintCanvas.svelte'
   import Formalize from './lib/formalize/Formalize.svelte'
+  import FieldSelect from './lib/ui/FieldSelect.svelte'
   import type { PaintApi, PaintState, Tool } from './lib/paint/types'
 
   const toolGroups = [
@@ -26,22 +27,38 @@
     { label: '选区', items: [
       { id: 'select', label: '矩形选区', shortcut: 'S', icon: SquareDashed },
     ]},
+    { label: '平移画布', items: [
+      { id: 'pan', label: '平移画布', shortcut: 'H', icon: Hand },
+    ]},
   ] as const
   const colors = ['#182334','#667084','#ffffff','#ca304a','#ee6a34','#f4aa33','#1f985e','#259ea8','#3158da','#7754ca']
+  const strokeWidths = [1,2,4,6,8,12,18,28,48].map(value=>({value,label:value+' px'}))
   const zooms = [0.125, 0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4]
+  const prefKey='webpaint:preferences:1'
+  function loadPrefs() {
+    try {
+      const raw: unknown = JSON.parse(localStorage.getItem(prefKey) ?? 'null')
+      if (raw && typeof raw==='object') return raw as Record<string,unknown>
+    } catch {}
+    return {}
+  }
+  const prefs=loadPrefs()
+  const savedTool=toolGroups.flatMap(group=>[...group.items]).find(item=>item.id===prefs.tool)?.id
+  const savedZoom=typeof prefs.zoom==='number' && Number.isFinite(prefs.zoom) ? Math.min(4,Math.max(.125,prefs.zoom)) : undefined
+  const savedColor=(value:unknown)=>typeof value==='string' && /^#[a-f\d]{6}$/i.test(value) ? value : undefined
   let paint: PaintApi | undefined = $state()
-  let info = $state<PaintState>({width: 960, height: 600, canUndo: false, canRedo: false, selection: null})
-  let tool = $state<Tool>('brush')
-  let foreground = $state('#182334')
-  let background = $state('#ffffff')
+  let info = $state<PaintState>({ready:false,width: 960, height: 600, canUndo: false, canRedo: false, selection: null})
+  let tool = $state<Tool>(savedTool ?? 'brush')
+  let foreground = $state(savedColor(prefs.foreground) ?? '#182334')
+  let background = $state(savedColor(prefs.background) ?? '#ffffff')
   let editColor = $state<'foreground'|'background'>('foreground')
-  let size = $state(4)
-  let filled = $state(false)
-  let zoom = $state(1)
+  let size = $state(strokeWidths.some(option=>option.value===prefs.size) ? Number(prefs.size) : 4)
+  let filled = $state(prefs.filled===true)
+  let zoom = $state(savedZoom ?? 1)
   let fileInput: HTMLInputElement
-  let fileLabel = $state('未命名')
+  let fileLabel = $state(typeof prefs.fileLabel==='string' ? prefs.fileLabel.slice(0,180) : '未命名')
   let importOnCanvas = false
-  let dirty = $state(false)
+  let dirty = $state(prefs.dirty===true)
   let notice = $state('')
   let noticeTimer: ReturnType<typeof setTimeout>
   let side = $state(false)
@@ -49,13 +66,19 @@
   let source = $state('')
   let sourceText = $state('')
   let panelVersion = $state(0)
-  let dialog = $state<'new'|'resize'|'text'|null>(null)
+  const scaleLimit = 4096
+  let dialog = $state<'new'|'resize'|null>(null)
   let showingDialog = $state(false)
   let targetWidth = $state(960)
   let targetHeight = $state(600)
   let scalePixels = $state(true)
-  let enteredText = $state('')
-  let settleText: ((text: string) => void) | undefined
+  const dimensionLimit = $derived(dialog === 'resize' && scalePixels ? scaleLimit : undefined)
+
+  $effect(()=>{
+    if(!info.ready)return
+    const preference={tool,foreground,background,size,filled,zoom,fileLabel,dirty}
+    try {localStorage.setItem(prefKey,JSON.stringify(preference))} catch {}
+  })
 
   function notify(message: string) {
     notice = message
@@ -81,7 +104,7 @@
     zoom = Math.max(.125, Math.min(1, Math.floor(Math.min((space.width-38)/info.width,(space.height-36)/info.height)*100)/100))
   }
   $effect(() => {
-    if (paint && window.matchMedia('(max-width: 760px)').matches) requestAnimationFrame(fit)
+    if (paint && savedZoom===undefined && window.matchMedia('(max-width: 760px)').matches) requestAnimationFrame(fit)
   })
   function dismissMenu(e: MouseEvent) {
     if ((e.target as Element | null)?.closest('button')) (e.currentTarget as HTMLElement).closest('details')?.removeAttribute('open')
@@ -113,7 +136,7 @@
       setTimeout(() => URL.revokeObjectURL(href), 2000)
       dirty = false
       notify('已下载 ' + a.download)
-    } catch { notify('导出失败，请重试。') }
+    } catch (error) { notify(error instanceof Error && error.message ? error.message : '导出失败，请重试。') }
   }
   function startFormalize() {
     if (!info.selection) {
@@ -145,40 +168,36 @@
   function openImageDialog(mode: 'new'|'resize') {
     targetWidth = mode === 'new' ? 960 : info.width
     targetHeight = mode === 'new' ? 600 : info.height
-    scalePixels = true
+    scalePixels = Math.max(targetWidth,targetHeight) <= scaleLimit
     dialog = mode
     showingDialog = true
   }
-  function askText() {
-    enteredText = ''
-    dialog = 'text'
-    showingDialog = true
-    return new Promise<string>(resolve => settleText = resolve)
-  }
-  function dismissDialog(text = '') {
-    settleText?.(text)
-    settleText = undefined
+  function dismissDialog() {
     showingDialog = false
     dialog = null
   }
   function applyDialog(event: SubmitEvent) {
     event.preventDefault()
-    if (dialog === 'text') { dismissDialog(enteredText.trim()); return }
-    if (!paint || !Number.isInteger(targetWidth) || !Number.isInteger(targetHeight) || Math.min(targetWidth,targetHeight)<1 || Math.max(targetWidth,targetHeight)>4096) return
-    if (dialog === 'new') {
-      paint.newImage(targetWidth,targetHeight)
-      fileLabel = '未命名'
-      dirty = false
-    } else paint.resize(targetWidth,targetHeight,scalePixels)
-    dismissDialog()
-    requestAnimationFrame(fit)
+    if (!paint || !dialog || !Number.isSafeInteger(targetWidth) || !Number.isSafeInteger(targetHeight) || Math.min(targetWidth,targetHeight)<1) return
+    if (dimensionLimit !== undefined && Math.max(targetWidth,targetHeight)>dimensionLimit) return
+    try {
+      if (dialog === 'new') {
+        paint.newImage(targetWidth,targetHeight)
+        fileLabel = '未命名'
+        dirty = false
+      } else paint.resize(targetWidth,targetHeight,scalePixels)
+      dismissDialog()
+      requestAnimationFrame(fit)
+    } catch (error) {
+      notify(error instanceof Error && error.message ? error.message : '无法调整画布尺寸。')
+    }
   }
   function textControl(target: EventTarget | null) {
     return target instanceof HTMLElement &&
       (target.matches('input,textarea,select') || target.isContentEditable)
   }
   function keyboard(e: KeyboardEvent) {
-    if (showingDialog || textControl(e.target) || e.defaultPrevented) return
+    if (!info.ready || showingDialog || textControl(e.target) || e.defaultPrevented) return
     const key = e.key.toLowerCase()
     if (e.ctrlKey || e.metaKey) {
       if (key === 'z') { e.preventDefault(); if (e.shiftKey) paint?.redo(); else paint?.undo() }
@@ -198,13 +217,13 @@
       if (side) side = false
       else { paint?.clearSelection(); suggestSelection = false }
     }
-    if (key === 'delete' && info.selection && !side) { e.preventDefault(); paint?.deleteSelection() }
+    if ((key === 'delete' || key === 'backspace') && info.selection && !side) { e.preventDefault(); paint?.deleteSelection() }
     if (key === '-' || key === '+') advanceZoom(key === '-' ? -1 : 1)
     const next = toolGroups.flatMap(g => [...g.items]).find(item => item.shortcut && item.shortcut.toLowerCase() === key)
     if (next && !side) tool = next.id
   }
   async function onPaste(e: ClipboardEvent) {
-    if (!paint || e.defaultPrevented || textControl(e.target) || showingDialog || side) return
+    if (!info.ready || !paint || e.defaultPrevented || textControl(e.target) || showingDialog || side) return
     const data = e.clipboardData
     const file = [...(data?.files ?? [])].find(item => item.type.startsWith('image/'))
       ?? [...(data?.items ?? [])].find(item => item.kind === 'file' && item.type.startsWith('image/'))?.getAsFile()
@@ -227,7 +246,7 @@
 <svelte:window onkeydown={keyboard} onpaste={onPaste} />
 <input class="sr-only" aria-label="打开本地图片文件" type="file" accept="image/png,image/jpeg,image/webp,image/bmp,image/gif" bind:this={fileInput} onchange={() => { const chosen = fileInput.files?.[0]; if (chosen) void importBlob(chosen, importOnCanvas); fileInput.value = '' }} />
 
-<div class="app">
+<div class="app" inert={!info.ready} aria-busy={!info.ready}>
   <header class="topbar">
     <div class="identity">
       <img src="./webpaint.svg" alt="" width="32" height="32" />
@@ -291,9 +310,7 @@
     {/each}
     <ToolbarGroup class="tool-group stroke-group" aria-label="描边">
       <div class="tool-row">
-        <select aria-label="笔宽" title="笔宽" bind:value={size}>
-          {#each [1,2,4,6,8,12,18,28,48] as width (width)}<option value={width}>{width} px</option>{/each}
-        </select>
+        <FieldSelect label="笔宽" options={strokeWidths} bind:value={size} compact />
         <ToolbarButton class={'icon fill-option '+(filled?'selected':'')} aria-label="填充形状" aria-pressed={filled} title="填充形状" onclick={() => filled=!filled}><Square size={16} fill={filled?'currentColor':'none'}/></ToolbarButton>
       </div>
       <span class="ribbon-caption">描边</span>
@@ -319,7 +336,7 @@
     <div class="surface" aria-label="绘图工作区">
       {#if suggestSelection && !info.selection}<div class="selection-guide"><SquareDashed size={17}/> 拖动框选文字和图形。 <Button aria-label="关闭提示" class="icon" onclick={() => suggestSelection=false}><X size={15}/></Button></div>{/if}
       <div class="canvas-holder">
-        <PaintCanvas bind:this={paint} {tool} {foreground} {background} {size} {filled} {zoom} onchange={modified} onpick={setColor} requestText={askText} />
+        <PaintCanvas bind:this={paint} {tool} {foreground} {background} {size} {filled} {zoom} onchange={modified} onpick={setColor} onerror={notify} />
       </div>
     </div>
     {#if side}
@@ -333,7 +350,7 @@
 
   <footer class="statusbar">
     <div class="status-left">
-      <span class="current-tool"><Pencil size={13}/> {shownTool()}</span>
+      <span class="current-tool" title={tool === 'pan' ? '拖到边缘可扩展画布' : undefined}>{#if tool === 'pan'}<Hand size={13}/>{:else}<Pencil size={13}/>{/if} {shownTool()}</span>
       <span class="status-sep"></span>
       <span>{info.width} × {info.height} px</span>
       {#if info.selection}<span class="selection-status">选区 {info.selection.width} × {info.selection.height}</span>{/if}
@@ -354,17 +371,13 @@
   <DialogBackdrop class="dialog-backdrop" />
   <DialogContent class="dialog-card">
     <header class="dialog-head">
-      <DialogTitle class="dialog-title">{dialog === 'text' ? '添加文字' : dialog === 'new' ? '新建画布' : '调整图像大小'}</DialogTitle>
+      <DialogTitle class="dialog-title">{dialog === 'new' ? '新建画布' : '调整图像大小'}</DialogTitle>
       <DialogClose class="icon" aria-label="关闭"><X size={18}/></DialogClose>
     </header>
-    <DialogDescription class="dialog-description">{dialog === 'text' ? '文字会放在刚才点击的位置。' : dialog === 'new' && dirty ? '新建会替换未导出的画布。' : '单位：像素。'}</DialogDescription>
+    <DialogDescription class="dialog-description">{dialog === 'new' && dirty ? '新建会替换未导出的画布。' : '单位：像素。'}</DialogDescription>
     <form class="dialog-form" onsubmit={applyDialog}>
-      {#if dialog === 'text'}
-        <textarea aria-label="要绘制的文字" rows="4" maxlength="2000" placeholder="在这里输入文字…" bind:value={enteredText}></textarea>
-      {:else}
-        <div class="dimensions"><label>宽度<input type="number" min="1" max="4096" required bind:value={targetWidth}/></label><label>高度<input type="number" min="1" max="4096" required bind:value={targetHeight}/></label></div>
-        {#if dialog === 'resize'}<label class="checkbox"><input type="checkbox" bind:checked={scalePixels}/> 缩放现有像素</label>{/if}
-      {/if}
+      <div class="dimensions"><label>宽度<input type="number" min="1" max={dimensionLimit} required bind:value={targetWidth}/></label><label>高度<input type="number" min="1" max={dimensionLimit} required bind:value={targetHeight}/></label></div>
+      {#if dialog === 'resize'}<label class="checkbox"><input type="checkbox" bind:checked={scalePixels}/> 缩放现有像素</label>{/if}
       <footer><DialogClose class="plain">取消</DialogClose><Button class="primary" type="submit">确定</Button></footer>
     </form>
   </DialogContent>

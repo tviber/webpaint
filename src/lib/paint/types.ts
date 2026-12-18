@@ -1,7 +1,7 @@
 export type Point = { x: number; y: number };
 export type Rect = Point & { width: number; height: number };
-export type Tool = 'pencil' | 'brush' | 'eraser' | 'fill' | 'picker' | 'line' | 'rect' | 'ellipse' | 'triangle' | 'arrow' | 'select' | 'text';
-export type PaintState = { width: number; height: number; canUndo: boolean; canRedo: boolean; selection: Rect | null };
+export type Tool = 'pencil' | 'brush' | 'eraser' | 'fill' | 'picker' | 'line' | 'rect' | 'ellipse' | 'triangle' | 'arrow' | 'select' | 'text' | 'pan';
+export type PaintState = { ready: boolean; width: number; height: number; canUndo: boolean; canRedo: boolean; selection: Rect | null };
 export interface PaintApi {
   state(): PaintState;
   undo(): void;

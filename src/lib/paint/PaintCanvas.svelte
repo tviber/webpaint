@@ -1,22 +1,39 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { flushSync, onMount } from 'svelte';
   import { bounds, clampDimensions, contains, has, limit, overlaps, shape, translate } from './geometry';
   import { encodeCanvas, floodFill, makeCanvas } from './raster';
+  import { readLocalDocument, saveLocalDocument } from './documentStorage';
+  import CanvasTextEditor from './CanvasTextEditor.svelte';
+  import { SparseRaster, canFlattenRaster } from './sparseRaster';
   import type { PaintState, Point, Rect, Tool } from './types';
 
   let { tool='brush', foreground='#181a23', background='#ffffff', size=3, filled=false, zoom=1,
-    onchange, onpick, requestText }: {
+    onchange, onpick, onerror }: {
     tool?: Tool; foreground?: string; background?: string; size?:number; filled?:boolean; zoom?:number;
     onchange?: (state:PaintState)=>void; onpick?: (color:string)=>void;
-    requestText?:()=>string | Promise<string>;
+    onerror?: (message:string)=>void;
   } = $props();
 
   type Note = { rect:Rect; text:string };
-  type Frame = { pixels:ImageData; notes:Note[] };
-  type SelectionMove = { source:Rect; destination:Rect; image:HTMLCanvasElement };
+  type Frame = { raster:SparseRaster; area:Rect; paper:string|null; notes:Note[] };
+  type SelectionMove = { source:Rect; destination:Rect; pixels:SparseRaster; };
   type Gesture = { id:number; start:Point; previous:Point; tool:Tool; before?:Frame; move?:SelectionMove };
   const samePosition=(a:Point,b:Point)=>a.x===b.x&&a.y===b.y;
   let canvas:HTMLCanvasElement;
+  let artboard:HTMLDivElement;
+  let surface:HTMLElement|null=null;
+  let raster=new SparseRaster();
+  let paper:string|null=null;
+  let originX=$state(0),originY=$state(0);
+  let buffer=$state({x:0,y:0,width:960,height:600});
+  let pan:{id:number;x:number;y:number}|null=null;
+  let draft=$state<{id:number;rect:Rect;text:string;font:number;color:string}|null>(null);
+  let textId=0;
+  let viewFrame=0;
+  let ready=$state(false);
+  let saveWarned=false;
+  const viewKey='webpaint:viewport:1',draftKey='webpaint:text-draft:1';
+  const growStep=512;
   let overlay:HTMLCanvasElement;
   let width=$state(960), height=$state(600);
   let selection=$state<Rect|null>(null);
@@ -24,92 +41,224 @@
   let previous:Frame[]=[], future:Frame[]=[];
   let internal:{image:HTMLCanvasElement; inSystem:boolean}|null=null;
   let gesture:Gesture|null=null;
-  let revision=0;
-  let initialized=false;
   const shapes:Tool[]=['line','rect','ellipse','triangle','arrow'];
   const pen:Tool[]=['brush','pencil','eraser'];
   const historyBytes=96*1024*1024;
   const historyLimit=40;
 
-  const context=()=>canvas.getContext('2d',{willReadFrequently:true})!;
   const top=()=>overlay.getContext('2d')!;
   const sizeSafe=()=>Number.isFinite(size)?limit(size,1,160):3;
   const activeWidth=(what:Tool)=>what==='pencil'?1:sizeSafe();
   const activeColor=(what:Tool)=>what==='eraser'?background:foreground;
-  const artBounds=():Rect=>({x:0,y:0,width,height});
+  const artBounds=():Rect=>({x:originX,y:originY,width,height});
 
-  function setSize(w:number,h:number){
-    width=w;height=h;
-    canvas.width=w;canvas.height=h;
-    overlay.width=w;overlay.height=h;
+  function setArea(r:Rect){originX=r.x;originY=r.y;width=r.width;height=r.height;}
+  function setSize(w:number,h:number){setArea({x:0,y:0,width:w,height:h});}
+  function intersect(a:Rect,b:Rect):Rect {
+    const x=Math.max(a.x,b.x),y=Math.max(a.y,b.y);
+    return {x,y,width:Math.max(0,Math.min(a.x+a.width,b.x+b.width)-x),height:Math.max(0,Math.min(a.y+a.height,b.y+b.height)-y)};
   }
-
-  function snapshot():Frame {
-    return {pixels:context().getImageData(0,0,width,height),notes:[...notes]};
+  function covering(a:Rect,b:Rect):Rect {
+    const x=Math.min(a.x,b.x),y=Math.min(a.y,b.y);
+    return {x,y,width:Math.max(a.x+a.width,b.x+b.width)-x,height:Math.max(a.y+a.height,b.y+b.height)-y};
   }
-  function addFrame(stack:Frame[],f:Frame) {
+  function render(ctx:CanvasRenderingContext2D,r:Rect){
+    if(paper){ctx.fillStyle=paper;ctx.fillRect(r.x,r.y,r.width,r.height);}
+    raster.render(ctx,r);
+  }
+  function paintMain(){
+    if(!canvas||!overlay)return;
+    const r=buffer;
+    const ratio=Math.min(1,4096/r.width,4096/r.height,Math.sqrt(12_000_000/(r.width*r.height)));
+    const w=Math.max(1,Math.floor(r.width*ratio)),h=Math.max(1,Math.floor(r.height*ratio));
+    for(const layer of [canvas,overlay]){
+      if(layer.width!==w)layer.width=w;
+      if(layer.height!==h)layer.height=h;
+      const ctx=layer.getContext('2d')!;
+      const sx=w/r.width,sy=h/r.height;
+      ctx.setTransform(sx,0,0,sy,-r.x*sx,-r.y*sy);
+      ctx.clearRect(r.x,r.y,r.width,r.height);
+      ctx.imageSmoothingEnabled=false;
+    }
+    render(canvas.getContext('2d')!,r);
+  }
+  function refreshView(){
+    if(surface&&artboard){
+      const a=artboard.getBoundingClientRect(),v=surface.getBoundingClientRect();
+      const pad=64;
+      const x=limit(Math.floor((v.left-a.left-pad)/zoom),0,width-1);
+      const y=limit(Math.floor((v.top-a.top-pad)/zoom),0,height-1);
+      const right=limit(Math.ceil((v.left+surface.clientWidth-a.left+pad)/zoom),x+1,width);
+      const bottom=limit(Math.ceil((v.top+surface.clientHeight-a.top+pad)/zoom),y+1,height);
+      const next={x:x+originX,y:y+originY,width:right-x,height:bottom-y};
+      if(!samePosition(next,buffer)||next.width!==buffer.width||next.height!==buffer.height)buffer=next;
+    }
+    paintMain();drawOverlay();
+  }
+  function requestView(){
+    if(!viewFrame)viewFrame=requestAnimationFrame(()=>{viewFrame=0;refreshView();});
+  }
+  function snapshot():Frame{
+    return {raster:raster.clone(),area:artBounds(),paper,notes:[...notes]};
+  }
+  function addFrame(stack:Frame[],f:Frame){
     stack.push(f);
-    let bytes=stack.reduce((total,x)=>total+x.pixels.data.length,0);
-    while(stack.length>1 && (stack.length>historyLimit || bytes>historyBytes)){
-      bytes-=stack.shift()!.pixels.data.length;
+    let bytes=stack.reduce((total,x)=>total+x.raster.estimatedBytes,0);
+    while(stack.length>1&&(stack.length>historyLimit||bytes>historyBytes)){
+      bytes-=stack.shift()!.raster.estimatedBytes;
     }
   }
-  function restore(frame:Frame) {
-    setSize(frame.pixels.width,frame.pixels.height);
-    context().putImageData(frame.pixels,0,0);
+  function restore(frame:Frame){
+    setArea(frame.area);raster=frame.raster.clone();paper=frame.paper;
     notes=[...frame.notes];selection=null;update();
   }
-  function fillBackground(ctx=context(),r:Rect=artBounds()){
-    ctx.clearRect(r.x,r.y,r.width,r.height);
-    ctx.fillStyle=background;ctx.fillRect(r.x,r.y,r.width,r.height);
+  function canClear(r:Rect){return background===paper||contains(r,artBounds())||canFlattenRaster(r);}
+  function fillBackground(r:Rect){
+    if(contains(r,artBounds())){paper=background;raster.clear();return;}
+    raster.clearRect(r);
+    if(background!==paper)raster.draw(r,ctx=>{ctx.fillStyle=background;ctx.fillRect(r.x,r.y,r.width,r.height);});
   }
-  function forgetWithin(rect:Rect) { notes=notes.filter(n=>!overlaps(n.rect,rect)); }
-  function update() { ++revision; drawOverlay(); onchange?.(readState()); }
-  function commit(frame:Frame) { addFrame(previous,frame);future=[];update(); }
-  function stopGesture() {
+  function forgetWithin(rect:Rect){notes=notes.filter(n=>!overlaps(n.rect,rect));}
+  function rememberDocument(){
+    if(!ready)return;
+    let saving:Promise<void>;
+    try {
+      saving=saveLocalDocument({
+        version:1,area:artBounds(),paper,selection:selection?{...selection}:null,
+        notes:notes.map(n=>({rect:{...n.rect},text:n.text})),tiles:raster.clone().serialize(),
+      });
+    } catch (error) {saving=Promise.reject(error);}
+    void saving.catch(()=>{
+      if(!saveWarned){saveWarned=true;onerror?.('无法保存到此浏览器，请下载备份。');}
+    });
+  }
+  function scrolled(){
+    requestView();
+    if(!ready||!surface)return;
+    try {localStorage.setItem(viewKey,JSON.stringify([surface.scrollLeft,surface.scrollTop]));} catch {}
+  }
+  function update(save=true){
+    refreshView();requestView();onchange?.(readState());
+    if(save)rememberDocument();
+  }
+  function commit(frame:Frame){addFrame(previous,frame);future=[];update();}
+  function stopGesture(){
     if(!gesture)return;
     const g=gesture;
     gesture=null;
     if(overlay.hasPointerCapture(g.id))overlay.releasePointerCapture(g.id);
     if(g.before)restore(g.before);
   }
-  function operation(action:()=>void) {
+  function operation(action:()=>void){
     stopGesture();
     const before=snapshot();
     action();
     commit(before);
   }
+  function growTo(r:Rect){
+    const area=artBounds(),next=covering(area,r);
+    if(contains(area,r))return;
+    setArea(next);
+    requestView();onchange?.(readState());
+  }
 
   onMount(()=>{
-    setSize(width,height);fillBackground();initialized=true;update();
+    paper=background;
+    surface=artboard.closest('.surface');
+    let live=true;
+    const observer=new ResizeObserver(requestView);
+    observer.observe(artboard);
+    if(surface){observer.observe(surface);surface.addEventListener('scroll',scrolled,{passive:true});}
+    update(false);
+    void (async()=>{
+      let view:unknown, savedDraft:unknown;
+      try {
+        view=JSON.parse(localStorage.getItem(viewKey)??'null');
+        savedDraft=JSON.parse(localStorage.getItem(draftKey)??'null');
+      } catch {}
+      try {
+        const document=await readLocalDocument();
+        if(document){
+          const savedRaster=await SparseRaster.deserialize(document.tiles);
+          if(!live)return;
+          setArea(document.area);raster=savedRaster;paper=document.paper;notes=document.notes;
+          selection=document.selection&&contains(document.area,document.selection)?document.selection:null;
+        }
+        if(tool==='text'&&savedDraft&&typeof savedDraft==='object'){
+          const d=savedDraft as NonNullable<typeof draft>;
+          const r=d.rect;
+          if(r&&[r.x,r.y,r.width,r.height].every(Number.isSafeInteger)&&r.width>=24&&r.height>0&&
+            typeof d.text==='string'&&d.text.length<=2000&&Number.isFinite(d.font)&&d.font>=12&&d.font<=250&&
+            typeof d.color==='string'&&/^#[a-f0-9]{6}$/i.test(d.color)){
+            setArea(covering(artBounds(),r));draft={...d,id:++textId};
+          }
+        }
+      }catch {if(live)onerror?.('无法恢复上次的画布。');}
+      finally {
+        if(live){
+          ready=true;flushSync(()=>update(false));
+          if(surface&&Array.isArray(view)&&view.length===2&&view.every(Number.isFinite)){
+            surface.scrollTo(view[0],view[1]);refreshView();
+          }
+        }
+      }
+    })();
     return ()=>{
-      initialized=false;
-      ++revision;
+      live=false;observer.disconnect();
+      surface?.removeEventListener('scroll',scrolled);
+      cancelAnimationFrame(viewFrame);
     };
   });
+  $effect(()=>{if(tool!=='text'&&draft)commitText();});
+  $effect(()=>{zoom;requestView();});
+  $effect(()=>{
+    const encoded=draft?JSON.stringify(draft):null;
+    if(!ready)return;
+    try {if(encoded)localStorage.setItem(draftKey,encoded);else localStorage.removeItem(draftKey);} catch {}
+  });
 
-  function artPoint(e:PointerEvent, forSelection=false):Point {
-    const r=overlay.getBoundingClientRect();
+  function artPoint(e:PointerEvent,forSelection=false):Point{
+    const r=artboard.getBoundingClientRect();
     return {
-      x:limit(Math.floor((e.clientX-r.left)*width/r.width),0,width-(forSelection?0:1)),
-      y:limit(Math.floor((e.clientY-r.top)*height/r.height),0,height-(forSelection?0:1)),
+      x:originX+limit(Math.floor((e.clientX-r.left)/zoom),0,width-(forSelection?0:1)),
+      y:originY+limit(Math.floor((e.clientY-r.top)/zoom),0,height-(forSelection?0:1)),
     };
+  }
+  function panTo(e:PointerEvent){
+    if(!pan||!surface)return;
+    const dx=pan.x-e.clientX,dy=pan.y-e.clientY;
+    pan.x=e.clientX;pan.y=e.clientY;
+    if(!dx&&!dy)return;
+    const a=artBounds(),before=artboard.getBoundingClientRect();
+    const left=surface.scrollLeft,top=surface.scrollTop;
+    const right=surface.scrollWidth-surface.clientWidth,bottom=surface.scrollHeight-surface.clientHeight;
+    const extra=(n:number)=>n>0?Math.ceil(n/(zoom*growStep))*growStep:0;
+    const l=extra(-left-dx),t=extra(-top-dy),r=extra(left+dx-right),b=extra(top+dy-bottom);
+    if(l||t||r||b){
+      flushSync(()=>growTo({x:a.x-l,y:a.y-t,width:a.width+l+r,height:a.height+t+b}));
+      const after=artboard.getBoundingClientRect();
+      surface.scrollLeft+=after.left-before.left+l*zoom+dx;
+      surface.scrollTop+=after.top-before.top+t*zoom+dy;
+    }else{
+      surface.scrollLeft=left+dx;
+      surface.scrollTop=top+dy;
+    }
+    refreshView();
   }
   function configure(ctx:CanvasRenderingContext2D,what:Tool){
     ctx.strokeStyle=ctx.fillStyle=activeColor(what);
     ctx.lineWidth=activeWidth(what);ctx.lineCap='round';ctx.lineJoin='round';
   }
   function stroke(what:Tool,a:Point,b:Point){
-    const ctx=context();
-    configure(ctx,what);
-    ctx.beginPath();
-    if(a.x===b.x&&a.y===b.y){
-      ctx.arc(a.x+.5,a.y+.5,activeWidth(what)/2,0,2*Math.PI);ctx.fill();
-    }else{
-      ctx.moveTo(a.x+.5,a.y+.5);ctx.lineTo(b.x+.5,b.y+.5);ctx.stroke();
-    }
-    const r=bounds(a,b), margin=activeWidth(what)/2+1;
-    forgetWithin({x:r.x-margin,y:r.y-margin,width:r.width+margin*2,height:r.height+margin*2});
+    const r=bounds(a,b),m=Math.ceil(activeWidth(what)/2+1);
+    const clip=intersect({x:r.x-m,y:r.y-m,width:r.width+2*m,height:r.height+2*m},artBounds());
+    raster.draw(clip,ctx=>{
+      configure(ctx,what);
+      ctx.beginPath();
+      if(samePosition(a,b)){ctx.arc(a.x+.5,a.y+.5,activeWidth(what)/2,0,2*Math.PI);ctx.fill();}
+      else{ctx.moveTo(a.x+.5,a.y+.5);ctx.lineTo(b.x+.5,b.y+.5);ctx.stroke();}
+    });
+    forgetWithin(clip);
   }
   function selectionBox(ctx:CanvasRenderingContext2D,r:Rect){
     ctx.save();
@@ -120,13 +269,20 @@
   }
   function drawOverlay(){
     if(!overlay)return;
-    const ctx=top();ctx.clearRect(0,0,width,height);
+    const ctx=top();ctx.clearRect(buffer.x,buffer.y,buffer.width,buffer.height);
     const g=gesture;
     if(g?.move){
-      const {source,destination,image}=g.move;
+      const {source,destination,pixels}=g.move;
       if(!samePosition(source,destination)){
         ctx.fillStyle=background;ctx.fillRect(source.x,source.y,source.width,source.height);
-        ctx.drawImage(image,destination.x,destination.y);
+        const visible=intersect(destination,buffer);
+        if(visible.width&&visible.height){
+          if(paper){ctx.fillStyle=paper;ctx.fillRect(visible.x,visible.y,visible.width,visible.height);}
+          const shift={x:destination.x-source.x,y:destination.y-source.y};
+          ctx.save();ctx.translate(shift.x,shift.y);
+          pixels.render(ctx,translate(visible,{x:-shift.x,y:-shift.y}));
+          ctx.restore();
+        }
       }
       selectionBox(ctx,destination);
     }else if(g?.tool==='select') selectionBox(ctx,bounds(g.start,g.previous));
@@ -136,23 +292,60 @@
   }
 
   function imageAt(r:Rect){
+    if(!canFlattenRaster(r))throw new RangeError('范围太大，请先缩小选区或裁剪画布。');
     const c=makeCanvas(r.width,r.height);
-    c.getContext('2d')!.drawImage(canvas,r.x,r.y,r.width,r.height,0,0,r.width,r.height);
+    const ctx=c.getContext('2d')!;
+    ctx.translate(-r.x,-r.y);render(ctx,r);ctx.resetTransform();
     return c;
   }
-  async function writeText(at:Point){
-    if(!requestText)return;
-    const token=revision;
-    const text=(await requestText()).trim().slice(0,2000);
-    if(!text||token!==revision||!initialized)return;
+  function beginText(at:Point){
+    const font=limit(Math.round(sizeSafe()*3+9),12,250);
+    const rect={...at,width:Math.ceil(Math.max(180,font*7)),height:Math.ceil(font*3.75)};
+    growTo(rect);
+    draft={id:++textId,rect,text:'',font,color:foreground};
+  }
+  function sizeText(w:number,h:number){
+    if(!draft)return;
+    const rect={...draft.rect,width:w,height:h};
+    growTo(rect);
+    draft.rect=rect;
+  }
+  function commitText(){
+    const value=draft;
+    if(!value)return;
+    draft=null;
+    const text=value.text.replace(/\r\n?/g,'\n').replace(/\t/g,'    ').slice(0,2000);
+    if(!text.trim())return;
+    const {font,color}=value;
+    const measure=makeCanvas(1,1).getContext('2d')!;
+    const fontSpec=font+'px system-ui, sans-serif';
+    measure.font=fontSpec;
+    const widthLimit=value.rect.width, step=font*1.25;
+    const lines:string[]=[];
+    for(const paragraph of text.split('\n')){
+      let line='';
+      for(const segment of paragraph.match(/\s+|[^\s]+/gu)??[]){
+        if(line&&segment.trim()&&measure.measureText(line+segment).width>widthLimit){
+          lines.push(line.trimEnd());line='';
+        }
+        for(const letter of segment){
+          if(line&&measure.measureText(line+letter).width>widthLimit){
+            lines.push(line.trimEnd());line='';
+          }
+          line+=letter;
+        }
+      }
+      lines.push(line);
+    }
+    const ink={...value.rect,width:Math.max(1,Math.ceil(Math.max(...lines.map(l=>measure.measureText(l).width)))),height:Math.ceil(lines.length*step)};
+    growTo(ink);
     operation(()=>{
-      const ctx=context();const font=limit(Math.round(sizeSafe()*3+9),12,250);
-      ctx.font=font+'px system-ui, sans-serif';ctx.textBaseline='top';ctx.fillStyle=foreground;
-      const lines=text.split('\n');
-      const rect={...at,width:Math.ceil(Math.max(...lines.map(line=>ctx.measureText(line).width))),height:Math.ceil(lines.length*font*1.25)};
-      forgetWithin(rect);
-      lines.forEach((line,index)=>ctx.fillText(line,at.x,at.y+index*font*1.25));
-      if(contains(artBounds(),rect))notes.push({text,rect});
+      forgetWithin(ink);
+      raster.draw(ink,ctx=>{
+        ctx.font=fontSpec;ctx.textBaseline='top';ctx.fillStyle=color;
+        lines.forEach((line,i)=>ctx.fillText(line,ink.x,ink.y+i*step));
+      });
+      notes.push({text,rect:ink});
     });
   }
   function colorAt(css:string){
@@ -161,22 +354,35 @@
     return Array.from(ctx.getImageData(0,0,1,1).data);
   }
   function pointerDown(e:PointerEvent){
-    if(e.button!==0||gesture)return;
+    if(!ready||(e.button!==0&&e.button!==1)||gesture||pan)return;
+    if(draft)commitText();
     e.preventDefault();overlay.focus({preventScroll:true});
+    if(tool==='pan'||e.button===1){
+      pan={id:e.pointerId,x:e.clientX,y:e.clientY};overlay.setPointerCapture(e.pointerId);return;
+    }
     const at=artPoint(e,tool==='select');
     if(tool==='picker'){
-      const rgb=context().getImageData(at.x,at.y,1,1).data.slice(0,3);
+      const rgb=imageAt({...at,width:1,height:1}).getContext('2d')!.getImageData(0,0,1,1).data.slice(0,3);
       onpick?.('#'+Array.from(rgb,n=>n.toString(16).padStart(2,'0')).join(''));return;
     }
     if(tool==='fill'){
-      const before=snapshot(),image=context().getImageData(0,0,width,height);
-      if(floodFill(image,at,colorAt(foreground))){
-        context().putImageData(image,0,0);
+      const area=artBounds();
+      if(!raster.estimatedBytes){
+        if(paper!==foreground)operation(()=>{paper=foreground;});
+        return;
+      }
+      if(!canFlattenRaster(area)){onerror?.('画布太大，无法一次填充。');return;}
+      const before=snapshot(),flat=imageAt(area),ctx=flat.getContext('2d')!;
+      const original=ctx.getImageData(0,0,width,height),image=ctx.getImageData(0,0,width,height);
+      if(floodFill(image,{x:at.x-area.x,y:at.y-area.y},colorAt(foreground))){
+        ctx.putImageData(image,0,0);
+        raster.clear();
+        raster.draw(area,tile=>tile.drawImage(flat,area.x,area.y));
         // Only keep text whose pixels were untouched by this fill.
         notes=notes.filter(({rect:r})=>{
           for(let y=r.y;y<r.y+r.height;y++)for(let x=r.x;x<r.x+r.width;x++){
-            const i=(y*width+x)*4;
-            for(let offset=0;offset<4;offset++)if(image.data[i+offset]!==before.pixels.data[i+offset])return false;
+            const i=((y-area.y)*width+x-area.x)*4;
+            for(let offset=0;offset<4;offset++)if(image.data[i+offset]!==original.data[i+offset])return false;
           }
           return true;
         });
@@ -184,15 +390,16 @@
       }
       return;
     }
-    if(tool==='text'){void writeText(at).catch(()=>{});return;}
+    if(tool==='text'){beginText(at);return;}
     const move=tool==='select' && selection && has(selection,at) && !e.shiftKey ? {...selection}:undefined;
     if(tool==='select'&&!move){selection=null;update();}
+    if(move&&!canClear(move)){onerror?.('选区太大，请缩小选区再移动。');return;}
     const g:Gesture={id:e.pointerId,start:at,previous:at,tool,
-      ...(move?{move:{source:move,destination:move,image:imageAt(move)}}:{}),
+      ...(move?{move:{source:move,destination:move,pixels:raster.clone()}}:{}),
       ...(pen.includes(tool)?{before:snapshot()}:{}),
     };
     gesture=g;overlay.setPointerCapture(e.pointerId);
-    if(pen.includes(g.tool))stroke(g.tool,at,at);
+    if(pen.includes(g.tool)){stroke(g.tool,at,at);paintMain();}
     drawOverlay();
   }
   function sample(g:Gesture,e:PointerEvent){
@@ -201,8 +408,8 @@
       const {source}=g.move;
       g.move.destination={
         ...source,
-        x:limit(source.x+p.x-g.start.x,0,width-source.width),
-        y:limit(source.y+p.y-g.start.y,0,height-source.height),
+        x:limit(source.x+p.x-g.start.x,originX,originX+width-source.width),
+        y:limit(source.y+p.y-g.start.y,originY,originY+height-source.height),
       };
     }else{
       if(pen.includes(g.tool)&&!samePosition(p,g.previous))stroke(g.tool,g.previous,p);
@@ -210,29 +417,33 @@
     }
   }
   function pointerMove(e:PointerEvent){
+    if(pan?.id===e.pointerId){panTo(e);return;}
     const g=gesture;if(!g||g.id!==e.pointerId)return;
     const events=e.getCoalescedEvents?.()??[];
     if(events.length)for(const evt of events)sample(g,evt);
     else sample(g,e);
+    if(g.before)paintMain();
     drawOverlay();
   }
   function release(e:PointerEvent){
     if(overlay.hasPointerCapture(e.pointerId))overlay.releasePointerCapture(e.pointerId);
   }
   function pointerUp(e:PointerEvent){
+    if(pan?.id===e.pointerId){pan=null;release(e);rememberDocument();return;}
     const g=gesture;if(!g||g.id!==e.pointerId)return;
     // Commit the selection where it was previewed. Release coordinates can
     // disagree with the last move; they must not reposition an already drawn patch.
     if(!g.move)sample(g,e);
     gesture=null;release(e);
     if(g.move){
-      const {source,destination,image}=g.move;
+      const {source,destination,pixels}=g.move;
       if(!samePosition(source,destination)){
         operation(()=>{
           const moving=notes.filter(n=>contains(source,n.rect));
           forgetWithin(source);forgetWithin(destination);
-          fillBackground(context(),source);
-          context().drawImage(image,destination.x,destination.y);
+          fillBackground(source);
+          if(paper)raster.clearRect(destination);
+          raster.blit(pixels,source,destination);
           notes.push(...moving.map(n=>({text:n.text,rect:translate(n.rect,{x:destination.x-source.x,y:destination.y-source.y})})));
           selection=destination;
         });
@@ -247,30 +458,36 @@
     if(shapes.includes(g.tool)){
       if(g.start.x===g.previous.x&&g.start.y===g.previous.y){drawOverlay();return;}
       operation(()=>{
-        const ctx=context();configure(ctx,g.tool);shape(ctx,g.tool,g.start,g.previous,filled,sizeSafe());
-        const r=bounds(g.start,g.previous), m=Math.max(4,sizeSafe()*3);
-        forgetWithin({x:r.x-m,y:r.y-m,width:r.width+m*2,height:r.height+m*2});
+        const r=bounds(g.start,g.previous),m=Math.ceil(Math.max(4,sizeSafe()*3));
+        const clip=intersect({x:r.x-m,y:r.y-m,width:r.width+m*2,height:r.height+m*2},artBounds());
+        raster.draw(clip,ctx=>{configure(ctx,g.tool);shape(ctx,g.tool,g.start,g.previous,filled,sizeSafe());});
+        forgetWithin(clip);
       });
     }
   }
   function pointerCancel(e:PointerEvent){
+    if(pan?.id===e.pointerId){pan=null;rememberDocument();}
     const g=gesture;
     if(g?.id===e.pointerId){stopGesture();drawOverlay();}
   }
 
   function readState():PaintState{
-    return {width,height,canUndo:!!previous.length,canRedo:!!future.length,selection:selection?{...selection}:null};
+    return {ready,width,height,canUndo:!!previous.length,canRedo:!!future.length,selection:selection?{...selection}:null};
   }
   export { readState as state };
   export function undo(){
-    stopGesture();const before=previous.pop();if(!before)return;
+    draft=null;stopGesture();const before=previous.pop();if(!before)return;
     addFrame(future,snapshot());restore(before);
   }
   export function redo(){
-    stopGesture();const after=future.pop();if(!after)return;
+    draft=null;stopGesture();const after=future.pop();if(!after)return;
     addFrame(previous,snapshot());restore(after);
   }
-  export function selectionPNG():string {return selection?imageAt(selection).toDataURL('image/png'):'';}
+  export function selectionPNG():string {
+    if(!selection)return '';
+    if(!canFlattenRaster(selection)){onerror?.('选区太大，请缩小后再试。');return '';}
+    return imageAt(selection).toDataURL('image/png');
+  }
   export function selectionText():string{
     if(!selection)return '';
     const r=selection;
@@ -280,19 +497,22 @@
   export function clearSelection(){stopGesture();selection=null;update();}
   export function crop(){
     if(!selection)return;
-    const r=selection,c=imageAt(r);
+    const r=selection;
     operation(()=>{
-      setSize(r.width,r.height);context().drawImage(c,0,0);
+      const next=new SparseRaster();next.blit(raster,r,{x:0,y:0});raster=next;setSize(r.width,r.height);
       notes=notes.filter(n=>contains(r,n.rect)).map(n=>({...n,rect:translate(n.rect,{x:-r.x,y:-r.y})}));
       selection=null;
     });
   }
   export function deleteSelection(){
     if(!selection)return;
-    const r=selection;operation(()=>{fillBackground(context(),r);forgetWithin(r);});
+    const r=selection;
+    if(!canClear(r)){onerror?.('选区太大，请缩小选区再清除。');return;}
+    operation(()=>{fillBackground(r);forgetWithin(r);});
   }
   export async function copy(remove=false){
     if(!selection)return;
+    if(!canFlattenRaster(selection)){onerror?.('选区太大，请缩小后再复制。');return;}
     const entry={image:imageAt(selection),inSystem:false};
     internal=entry;
     if(remove)deleteSelection();
@@ -307,11 +527,11 @@
     operation(()=>{
       const scale=Math.min(1,width/w,height/h),dw=Math.max(1,Math.round(w*scale)),dh=Math.max(1,Math.round(h*scale));
       const r={
-        x:atOrigin?0:limit(selection?.x??12,0,width-dw),
-        y:atOrigin?0:limit(selection?.y??12,0,height-dh),
+        x:atOrigin?originX:limit(selection?.x??originX+12,originX,originX+width-dw),
+        y:atOrigin?originY:limit(selection?.y??originY+12,originY,originY+height-dh),
         width:dw,height:dh,
       };
-      context().drawImage(image,r.x,r.y,dw,dh);forgetWithin(r);selection=r;
+      raster.draw(r,ctx=>ctx.drawImage(image,r.x,r.y,dw,dh));forgetWithin(r);selection=r;
     });
   }
   export function pasteLocal(onlyUnsynced=false){
@@ -321,9 +541,10 @@
     return true;
   }
   export async function pasteImage(file:Blob){
-    await decodeImage(file,bitmap=>stamp(bitmap,bitmap.width,bitmap.height,true));
+    await decodeImage(file,bitmap=>{commitText();stamp(bitmap,bitmap.width,bitmap.height,true);});
   }
   export async function paste(){
+    commitText();
     if(pasteLocal(true))return true;
     if(navigator.clipboard?.read){
       try {
@@ -336,36 +557,55 @@
     }
     return pasteLocal();
   }
+  function replaceWithImage(c:HTMLCanvasElement,w:number,h:number){
+    setSize(w,h);paper=null;raster=new SparseRaster();
+    raster.draw(artBounds(),ctx=>ctx.drawImage(c,0,0));
+  }
   export function resize(w:number,h:number,scale=true){
-    [w,h]=clampDimensions(w,h);if(w===width&&h===height)return;
-    const pw=width,ph=height,c=imageAt(artBounds());
+    commitText();
+    w=Math.max(1,Math.round(w));h=Math.max(1,Math.round(h));
+    if(w===width&&h===height)return;
+    const old=artBounds();
+    const newArea={x:old.x,y:old.y,width:w,height:h};
+    if(scale&&(!canFlattenRaster(old)||!canFlattenRaster(newArea))){
+      onerror?.('画布太大，取消「缩放现有像素」后再调整尺寸。');return;
+    }
+    const image=scale?imageAt(old):null;
     operation(()=>{
-      setSize(w,h);fillBackground();
-      const ctx=context();ctx.imageSmoothingEnabled=false;
-      ctx.drawImage(c,0,0,scale?w:pw,scale?h:ph);
-      notes=notes.map(n=>scale?{...n,rect:{
-        x:Math.round(n.rect.x*w/pw),y:Math.round(n.rect.y*h/ph),
-        width:Math.ceil(n.rect.width*w/pw),height:Math.ceil(n.rect.height*h/ph),
-      }}:n).filter(n=>contains(artBounds(),n.rect));selection=null;
+      const next=new SparseRaster();
+      if(image){
+        next.draw(newArea,ctx=>{ctx.imageSmoothingEnabled=false;ctx.drawImage(image,old.x,old.y,w,h);});
+        notes=notes.map(n=>({...n,rect:{
+          x:old.x+Math.round((n.rect.x-old.x)*w/old.width),y:old.y+Math.round((n.rect.y-old.y)*h/old.height),
+          width:Math.ceil(n.rect.width*w/old.width),height:Math.ceil(n.rect.height*h/old.height),
+        }}));
+      }else{
+        const cut=intersect(old,newArea);
+        next.blit(raster,cut,{x:cut.x,y:cut.y});
+      }
+      setArea(newArea);raster=next;
+      notes=notes.filter(n=>contains(newArea,n.rect));selection=null;
     });
+  }
+  function transformImage(transform:(ctx:CanvasRenderingContext2D,w:number,h:number)=>void,w=width,h=height){
+    if(!canFlattenRaster(artBounds())){onerror?.('画布太大，请先裁剪再变换。');return;}
+    const source=imageAt(artBounds()),c=makeCanvas(w,h);
+    const ctx=c.getContext('2d')!;
+    transform(ctx,w,h);ctx.drawImage(source,0,0);
+    operation(()=>{replaceWithImage(c,w,h);selection=null;notes=[];});
   }
   export function rotate(degrees:90|-90|180){
-    const pw=width,ph=height,c=imageAt(artBounds());
-    operation(()=>{
-      setSize(degrees===180?pw:ph,degrees===180?ph:pw);
-      const ctx=context();
-      ctx.translate(width/2,height/2);ctx.rotate(degrees*Math.PI/180);ctx.drawImage(c,-pw/2,-ph/2);
-      ctx.resetTransform();selection=null;notes=[];
-    });
+    commitText();
+    transformImage((ctx,w,h)=>{
+      ctx.translate(degrees===90||degrees===180?w:0,degrees===-90||degrees===180?h:0);
+      ctx.rotate(degrees*Math.PI/180);
+    },degrees===180?width:height,degrees===180?height:width);
   }
   export function flip(axis:'horizontal'|'vertical'){
-    const c=imageAt(artBounds());
-    operation(()=>{
-      const ctx=context(),horizontal=axis==='horizontal';
-      ctx.clearRect(0,0,width,height);
-      ctx.translate(horizontal?width:0,horizontal?0:height);
-      ctx.scale(horizontal?-1:1,horizontal?1:-1);ctx.drawImage(c,0,0);
-      ctx.resetTransform();selection=null;notes=[];
+    commitText();
+    transformImage((ctx,w,h)=>{
+      ctx.translate(axis==='horizontal'?w:0,axis==='vertical'?h:0);
+      ctx.scale(axis==='horizontal'?-1:1,axis==='vertical'?-1:1);
     });
   }
   async function decodeImage(file:Blob,use:(bitmap:ImageBitmap)=>void){
@@ -376,73 +616,87 @@
   }
   export async function importFile(file:Blob,asLayer=false){
     await decodeImage(file,bitmap=>{
+      if(asLayer)commitText();else draft=null;
       if(asLayer)stamp(bitmap,bitmap.width,bitmap.height);
       else operation(()=>{
         const ratio=Math.min(1,4096/Math.max(bitmap.width,bitmap.height));
         const [w,h]=clampDimensions(bitmap.width*ratio,bitmap.height*ratio);
-        setSize(w,h);context().drawImage(bitmap,0,0,w,h);selection=null;notes=[];
+        setSize(w,h);raster=new SparseRaster();paper=null;
+        raster.draw(artBounds(),ctx=>ctx.drawImage(bitmap,0,0,w,h));selection=null;notes=[];
       });
     });
   }
   export async function insertDiagram(file:Blob) {
     const diagram=await createImageBitmap(file);
     try {
-      const previousWidth=width;
-      const previousHeight=height;
-      const extra=Math.min(300,4096-previousWidth);
-      if(extra<128)throw new Error('画布已接近 4096 px 上限，请缩小画布后再插入。');
-      const ratio=Math.min(1,(extra-24)/diagram.width,Math.max(1,previousHeight-24)/diagram.height);
+      commitText();
+      const extra=300;
+      const ratio=Math.min(1,(extra-24)/diagram.width,Math.max(1,height-24)/diagram.height);
       const w=Math.max(1,Math.round(diagram.width*ratio));
       const h=Math.max(1,Math.round(diagram.height*ratio));
-      const x=previousWidth+Math.floor((extra-w)/2),y=Math.floor((previousHeight-h)/2);
+      const x=originX+width+Math.floor((extra-w)/2),y=originY+Math.floor((height-h)/2);
       operation(()=>{
-        const previous=context().getImageData(0,0,previousWidth,previousHeight);
-        setSize(previousWidth+extra,previousHeight);
-        fillBackground();
-        const ctx=context();
-        ctx.putImageData(previous,0,0);
-        ctx.drawImage(diagram,x,y,w,h);
-        selection={x,y,width:w,height:h};
+        width+=extra;
+        const placed={x,y,width:w,height:h};
+        raster.draw(placed,ctx=>ctx.drawImage(diagram,x,y,w,h));
+        selection=placed;
       });
     } finally {diagram.close();}
   }
   export function exportImage(type='image/png',quality=.92):Promise<Blob>{
-    return encodeCanvas(canvas,type,quality);
+    commitText();
+    return encodeCanvas(imageAt(artBounds()),type,quality);
   }
   export function newImage(w=960,h=600){
-    operation(()=>{setSize(...clampDimensions(w,h));fillBackground();selection=null;notes=[];});
+    draft=null;
+    operation(()=>{setSize(Math.max(1,Math.round(w)),Math.max(1,Math.round(h)));raster=new SparseRaster();paper=background;selection=null;notes=[];});
   }
   export function loadExample(){
+    draft=null;
     operation(()=>{
-      setSize(960,600);fillBackground();selection=null;notes=[];
-      const ctx=context();
-      ctx.fillStyle='#172646';ctx.textBaseline='top';ctx.font='500 30px system-ui,sans-serif';
-      const lines=['例题　如图，在 Rt△ABC 中，∠C = 90°，','AC = 6，BC = 8。求 AB 的长。'];
-      const textWidth=Math.ceil(Math.max(...lines.map(line=>ctx.measureText(line).width)));
-      lines.forEach((line,i)=>ctx.fillText(line,115,90+i*45));
-      ctx.strokeStyle='#172646';ctx.lineWidth=3;
-      ctx.beginPath();ctx.moveTo(205,235);ctx.lineTo(205,466);ctx.lineTo(513,466);ctx.closePath();ctx.stroke();
-      ctx.beginPath();ctx.moveTo(205,446);ctx.lineTo(225,446);ctx.lineTo(225,466);ctx.stroke();
-      ctx.font='25px system-ui,sans-serif';
-      for(const [letter,x,y] of [['A',183,204],['B',519,459],['C',180,469],['6',175,341],['8',351,477]] as const){
-        ctx.fillText(letter,x,y);
-      }
-      notes=[{rect:{x:115,y:90,width:textWidth,height:85},text:lines.join('\n')}];
+      setSize(960,600);raster=new SparseRaster();paper=background;selection=null;notes=[];
+      const region={x:112,y:87,width:758,height:410};
+      const write=(ctx:CanvasRenderingContext2D)=>{
+        ctx.fillStyle='#172646';ctx.textBaseline='top';ctx.font='500 30px system-ui,sans-serif';
+        const lines=['例题　如图，在 Rt△ABC 中，∠C = 90°，','AC = 6，BC = 8。求 AB 的长。'];
+        const textWidth=Math.ceil(Math.max(...lines.map(line=>ctx.measureText(line).width)));
+        lines.forEach((line,i)=>ctx.fillText(line,115,90+i*45));
+        ctx.strokeStyle='#172646';ctx.lineWidth=3;
+        ctx.beginPath();ctx.moveTo(205,235);ctx.lineTo(205,466);ctx.lineTo(513,466);ctx.closePath();ctx.stroke();
+        ctx.beginPath();ctx.moveTo(205,446);ctx.lineTo(225,446);ctx.lineTo(225,466);ctx.stroke();
+        ctx.font='25px system-ui,sans-serif';
+        for(const [letter,x,y] of [['A',183,204],['B',519,459],['C',180,469],['6',175,341],['8',351,477]] as const){
+          ctx.fillText(letter,x,y);
+        }
+        notes=[{rect:{x:115,y:90,width:textWidth,height:85},text:lines.join('\n')}];
+      };
+      raster.draw(region,write);
     });
   }
 </script>
 
-<div class="artboard" style:width={width*zoom+'px'} style:height={height*zoom+'px'}>
-  <canvas class="illustration" bind:this={canvas} aria-label="画布内容" style:image-rendering={zoom>1?'pixelated':'auto'}></canvas>
-  <canvas class="input" bind:this={overlay} aria-label="画布工具" tabindex="0"
-    style:cursor={tool==='text'?'text':tool==='select'&&selection?'move':'crosshair'}
-    onpointerdown={pointerDown} onpointermove={pointerMove} onpointerup={pointerUp}
-    onpointercancel={pointerCancel} onlostpointercapture={pointerCancel} oncontextmenu={(e)=>e.preventDefault()}
-  ></canvas>
+<div class="artboard" bind:this={artboard} style:width={width*zoom+'px'} style:height={height*zoom+'px'}>
+  <div class="view" style:left={(buffer.x-originX)*zoom+'px'} style:top={(buffer.y-originY)*zoom+'px'}
+    style:width={buffer.width*zoom+'px'} style:height={buffer.height*zoom+'px'}>
+    <canvas class="illustration" bind:this={canvas} aria-label="画布内容" style:image-rendering={zoom>1?'pixelated':'auto'}></canvas>
+    <canvas class="input" bind:this={overlay} aria-label="画布工具" tabindex="0"
+      style:cursor={tool==='pan'?'grab':tool==='text'?'text':tool==='select'&&selection?'move':'crosshair'}
+      onpointerdown={pointerDown} onpointermove={pointerMove} onpointerup={pointerUp}
+      onpointercancel={pointerCancel} onlostpointercapture={pointerCancel} oncontextmenu={(e)=>e.preventDefault()}
+    ></canvas>
+  </div>
+  {#if draft}
+    {#key draft.id}
+      <CanvasTextEditor x={draft.rect.x-originX} y={draft.rect.y-originY} width={draft.rect.width}
+        height={draft.rect.height} {zoom} font={draft.font} color={draft.color} initialText={draft.text}
+        onchange={text=>{if(draft)draft.text=text;}} onresize={sizeText} oncommit={commitText} oncancel={()=>draft=null}/>
+    {/key}
+  {/if}
 </div>
 
 <style>
   .artboard { position:relative;flex:none;overflow:hidden;background:repeating-conic-gradient(#edf0f4 0 25%,white 0 50%) 0 / 16px 16px; }
+  .view { position:absolute; }
   canvas { position:absolute;inset:0;width:100%;height:100%;display:block; }
   .illustration { pointer-events:none; }
   .input { touch-action:none; }
