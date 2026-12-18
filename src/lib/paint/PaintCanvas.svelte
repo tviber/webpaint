@@ -25,7 +25,8 @@
     {x:-1,y:1,label:'左下',cursor:'nesw'}, {x:0,y:1,label:'下',cursor:'ns'}, {x:1,y:1,label:'右下',cursor:'nwse'},
   ] as const;
   const sameRect=(a:Rect,b:Rect)=>samePosition(a,b)&&a.width===b.width&&a.height===b.height;
-  type Gesture = { id:number; start:Point; previous:Point; tool:Tool; before?:Frame; transform?:SelectionTransform };
+  type Gesture = { id:number; start:Point; previous:Point; tool:Tool; before?:Frame; transform?:SelectionTransform;
+    shapeStyle?:{color:string;width:number;filled:boolean} };
   const samePosition=(a:Point,b:Point)=>a.x===b.x&&a.y===b.y;
   let canvas:HTMLCanvasElement;
   let artboard:HTMLDivElement;
@@ -46,6 +47,7 @@
   let width=$state(960), height=$state(600);
   let selection=$state<Rect|null>(null);
   let transformPreview=$state<Rect|null>(null);
+  let overSelection=$state(false);
   let handleRect=$derived(transformPreview??selection);
   let notes:RegionNote[]=[];
   let previous:Frame[]=[], future:Frame[]=[];
@@ -180,7 +182,11 @@
     let live=true;
     const observer=new ResizeObserver(requestView);
     observer.observe(artboard);
-    if(surface){observer.observe(surface);surface.addEventListener('scroll',scrolled,{passive:true});}
+    if(surface){
+      observer.observe(surface);
+      surface.addEventListener('scroll',scrolled,{passive:true});
+      surface.addEventListener('pointerdown',gutterSelect);
+    }
     update(false);
     void (async()=>{
       let view:unknown, savedDraft:unknown;
@@ -218,6 +224,7 @@
     return ()=>{
       live=false;observer.disconnect();edits.reset();
       surface?.removeEventListener('scroll',scrolled);
+      surface?.removeEventListener('pointerdown',gutterSelect);
       cancelAnimationFrame(viewFrame);
     };
   });
@@ -288,6 +295,12 @@
     ctx.strokeRect(r.x+.5,r.y+.5,r.width,r.height);
     ctx.restore();
   }
+  function drawShape(ctx:CanvasRenderingContext2D,g:Gesture){
+    const style=g.shapeStyle!;
+    ctx.strokeStyle=ctx.fillStyle=style.color;
+    ctx.lineWidth=style.width;ctx.lineCap='round';ctx.lineJoin='round';
+    shape(ctx,g.tool,g.start,g.previous,style.filled,style.width);
+  }
   function drawOverlay(){
     if(!overlay)return;
     const ctx=top();ctx.clearRect(buffer.x,buffer.y,buffer.width,buffer.height);
@@ -309,10 +322,10 @@
         }
       }
       selectionBox(ctx,destination);
-    }else if(g?.tool==='select') selectionBox(ctx,bounds(g.start,g.previous));
-    else if(g&&shapes.includes(g.tool)){
-      configure(ctx,g.tool);shape(ctx,g.tool,g.start,g.previous,filled,activeWidth(g.tool));
-    }else if(selection)selectionBox(ctx,selection);
+    }else if(g?.tool==='select'||(g?.tool==='text'&&textBounds(g))){
+      selectionBox(ctx,bounds(g.start,g.previous));
+    }else if(g?.shapeStyle)drawShape(ctx,g);
+    else if(selection)selectionBox(ctx,selection);
   }
 
   function imageAt(r:Rect){
@@ -322,9 +335,16 @@
     ctx.translate(-r.x,-r.y);render(ctx,r);ctx.resetTransform();
     return c;
   }
-  function beginText(at:Point){
+  function textBounds(g:Gesture):Rect|null{
+    const rect=bounds(g.start,g.previous);
+    return rect.width>=24&&rect.height*zoom>=5?rect:null;
+  }
+  function beginText(g:Gesture){
     const font=limit(Math.round(sizeSafe()*3+9),12,250);
-    const rect={...at,width:Math.ceil(Math.max(180,font*7)),height:Math.ceil(font*3.75)};
+    const chosen=textBounds(g);
+    const minHeight=Math.ceil(font*1.25);
+    const rect=chosen?{...chosen,height:Math.max(minHeight,chosen.height)}
+      :{...g.start,width:Math.ceil(Math.max(144,font*7)),height:minHeight};
     growTo(rect);
     draft={id:++textId,rect,text:'',font,color:foreground};
   }
@@ -409,13 +429,24 @@
     if(e.isTrusted&&(gesture?.id===e.pointerId||pan?.id===e.pointerId)&&!overlay.hasPointerCapture(e.pointerId))
       pointerUp(e,false);
   }
+  function moveInsteadOfResize(e:PointerEvent,anchor:ResizeAnchor){
+    if(!selection||!has(selection,artPoint(e,true)))return false;
+    // Take a generous outward hit target, but do not claim interior drags
+    // well past the visible handle. There the user's grab means move.
+    const art=artboard.getBoundingClientRect();
+    const x=art.left+(selection.x-originX+selection.width*(anchor.x+1)/2)*zoom;
+    const y=art.top+(selection.y-originY+selection.height*(anchor.y+1)/2)*zoom;
+    const insideRadius=e.pointerType==='touch'?8:5;
+    return Math.abs(e.clientX-x)>insideRadius||Math.abs(e.clientY-y)>insideRadius;
+  }
   function startSelectionResize(e:PointerEvent,anchor:ResizeAnchor){
     finishUncaptured(e);
     if(e.shiftKey||e.button===1){pointerDown(e);return;}
     if(!ready||!selection||tool!=='select'||e.button!==0||gesture||pan)return;
+    if(moveInsteadOfResize(e,anchor)){pointerDown(e);return;}
+    const at=artPoint(e,true);
     e.preventDefault();overlay.focus({preventScroll:true});
     if(!canFlattenRaster(selection)){onerror?.('选区太大，请缩小选区再调整大小。');return;}
-    const at=artPoint(e,true);
     gesture={id:e.pointerId,start:at,previous:at,tool,transform:scaleTransform({...selection},anchor)};
     overlay.setPointerCapture(e.pointerId);drawOverlay();
   }
@@ -431,7 +462,30 @@
     if(!canFlattenRaster(source)||!canFlattenRaster(destination)){onerror?.('选区太大，无法调整大小。');return;}
     finishTransform({...scaleTransform(source,anchor),destination});
   }
-  function pointerDown(e:PointerEvent){
+  function moveWithin(source:Rect,delta:Point):Rect{
+    return {...source,
+      x:limit(source.x+delta.x,originX,originX+width-source.width),
+      y:limit(source.y+delta.y,originY,originY+height-source.height),
+    };
+  }
+  function moveKey(e:KeyboardEvent){
+    if(tool!=='select'||!selection||gesture||pan||e.ctrlKey||e.metaKey||e.altKey)return;
+    const step=e.shiftKey?10:1;
+    const x=e.key==='ArrowLeft'?-step:e.key==='ArrowRight'?step:0;
+    const y=e.key==='ArrowUp'?-step:e.key==='ArrowDown'?step:0;
+    if(!x&&!y)return;
+    e.preventDefault();
+    const source={...selection},destination=moveWithin(source,{x,y});
+    if(sameRect(source,destination))return;
+    if(!canClear(source)){onerror?.('选区太大，请缩小选区再移动。');return;}
+    finishTransform({kind:'move',source,destination,pixels:raster.clone()});
+  }
+  function gutterSelect(e:PointerEvent){
+    if(tool!=='select'||e.button!==0||e.pointerType==='touch'||!(e.target instanceof Element))return;
+    if(e.target!==surface&&!e.target.matches('.canvas-holder'))return;
+    pointerDown(e,true);
+  }
+  function pointerDown(e:PointerEvent,forceNew=false){
     finishUncaptured(e);
     if(!ready||(e.button!==0&&e.button!==1)||gesture||pan)return;
     if(draft)commitText();
@@ -470,13 +524,15 @@
       }
       return;
     }
-    if(tool==='text'){beginText(at);return;}
-    const move=tool==='select' && selection && has(selection,at) && !e.shiftKey ? {...selection}:undefined;
-    if(tool==='select'&&!move){selection=null;update();}
+    const move=tool==='select' && selection && has(selection,at) && !forceNew && !e.shiftKey ? {...selection}:undefined;
+    // Only clear an existing selection when starting a replacement marquee.
+    // A fresh background press does not need a full document save/repaint.
+    if(tool==='select'&&!move)deselect();
     if(move&&!canClear(move)){onerror?.('选区太大，请缩小选区再移动。');return;}
     const g:Gesture={id:e.pointerId,start:at,previous:at,tool,
       ...(move?{transform:{kind:'move' as const,source:move,destination:move,pixels:raster.clone()}}:{}),
       ...(pen.includes(tool)?{before:snapshot()}:{}),
+      ...(shapes.includes(tool)?{shapeStyle:{color:activeColor(tool),width:activeWidth(tool),filled}}:{}),
     };
     gesture=g;overlay.setPointerCapture(e.pointerId);
     if(pen.includes(g.tool)){stroke(g.tool,at,at);paintMain();}
@@ -490,19 +546,18 @@
       if(g.transform.kind==='scale'){
         const next=resizeFromAnchor(source,g.transform.anchor,delta,artBounds());
         if(canFlattenRaster(next))g.transform.destination=next;
-      }else{
-        g.transform.destination={
-          ...source,
-          x:limit(source.x+delta.x,originX,originX+width-source.width),
-          y:limit(source.y+delta.y,originY,originY+height-source.height),
-        };
-      }
+      }else g.transform.destination=moveWithin(source,delta);
     }else{
       if(pen.includes(g.tool)&&!samePosition(p,g.previous))stroke(g.tool,g.previous,p);
       g.previous=p;
     }
   }
   function pointerMove(e:PointerEvent){
+    if(e.target===overlay&&tool==='select'){
+      const box=artboard.getBoundingClientRect();
+      overSelection=!!selection&&!e.shiftKey&&e.clientX>=box.left&&e.clientY>=box.top&&
+        e.clientX<box.right&&e.clientY<box.bottom&&has(handleRect??selection,artPoint(e,true));
+    }
     const isOurPointer=pan?.id===e.pointerId||gesture?.id===e.pointerId;
     if(!isOurPointer)return;
     // If the mouse was released outside the document while capture was lost,
@@ -524,9 +579,9 @@
   function pointerUp(e:PointerEvent,useEndpoint=true){
     if(pan?.id===e.pointerId){pan=null;release(e);rememberDocument();edits.gestureEnded();return;}
     const g=gesture;if(!g||g.id!==e.pointerId)return;
-    // Commit the selection where it was previewed. Release coordinates can
-    // disagree with the last move; they must not reposition an already drawn patch.
-    if(useEndpoint&&!g.transform)sample(g,e);
+    // Commit all previewed geometry as it was shown; the release event
+    // signals completion, not a new rectangle/line endpoint.
+    if(useEndpoint&&g.before)sample(g,e);
     gesture=null;transformPreview=null;release(e);edits.gestureEnded();
     if(g.transform){
       finishTransform(g.transform);
@@ -537,12 +592,13 @@
       selection=r.width&&r.height?r:null;update();return;
     }
     if(g.before){commit(g.before);return;}
-    if(shapes.includes(g.tool)){
+    if(g.tool==='text'){drawOverlay();beginText(g);return;}
+    if(g.shapeStyle){
       if(g.start.x===g.previous.x&&g.start.y===g.previous.y){drawOverlay();return;}
       operation(()=>{
-        const r=bounds(g.start,g.previous),m=Math.ceil(Math.max(4,sizeSafe()*3));
+        const r=bounds(g.start,g.previous),m=Math.ceil(Math.max(4,g.shapeStyle!.width*3));
         const clip=intersect({x:r.x-m,y:r.y-m,width:r.width+m*2,height:r.height+m*2},artBounds());
-        raster.draw(clip,ctx=>{configure(ctx,g.tool);shape(ctx,g.tool,g.start,g.previous,filled,sizeSafe());});
+        raster.draw(clip,ctx=>drawShape(ctx,g));
         forgetWithin(clip);
       });
     }
@@ -834,8 +890,8 @@
     style:width={buffer.width*zoom+'px'} style:height={buffer.height*zoom+'px'}>
     <canvas class="illustration" bind:this={canvas} aria-label="画布内容" style:image-rendering={zoom>1?'pixelated':'auto'}></canvas>
     <canvas class="input" bind:this={overlay} aria-label="画布工具" tabindex="0"
-      style:cursor={tool==='pan'?'grab':tool==='text'?'text':tool==='select'&&selection?'move':'crosshair'}
-      onpointerdown={pointerDown} oncontextmenu={(e)=>e.preventDefault()}
+      style:cursor={tool==='pan'?'grab':tool==='text'?'text':tool==='select'&&selection&&overSelection?'move':'crosshair'}
+      onpointerdown={(event)=>pointerDown(event)} onkeydown={moveKey} oncontextmenu={(e)=>e.preventDefault()}
     ></canvas>
   </div>
   {#if tool==='select' && handleRect}
@@ -848,6 +904,8 @@
         style:cursor={handle.cursor+'-resize'}
         style:--hit-x={Math.min(20,handleRect.width*zoom/3)+'px'}
         style:--hit-y={Math.min(20,handleRect.height*zoom/3)+'px'}
+        onpointermove={event=>{event.currentTarget.style.cursor=event.shiftKey?'crosshair':
+          moveInsteadOfResize(event,handle)?'move':handle.cursor+'-resize';}}
         onpointerdown={event=>startSelectionResize(event,handle)} onkeydown={event=>resizeKey(event,handle)}
       ></button>
     {/each}

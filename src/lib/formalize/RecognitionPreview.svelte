@@ -62,7 +62,7 @@
     {#if message}<small role="status">{message}</small>{/if}
   {/if}
   {#if report.question}
-    <div><strong>识别到的题干</strong><pre>{report.question}</pre></div>
+    <div><strong>题干</strong><pre>{report.question}</pre></div>
     <Button type="button" onclick={onapply}>填入题卡</Button>
   {/if}
   {#if report.transcription}

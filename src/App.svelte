@@ -211,6 +211,10 @@
     return target instanceof HTMLElement &&
       (target.matches('input,textarea,select') || target.isContentEditable)
   }
+  function pickTool(next:Tool) {
+    if(next==='select'&&tool==='select')paint?.clearSelection()
+    tool=next
+  }
   function keyboard(e: KeyboardEvent) {
     if (!info.ready || showingDialog || providerDialog || textControl(e.target) || e.defaultPrevented) return
     const key = e.key.toLowerCase()
@@ -234,7 +238,7 @@
     if ((key === 'delete' || key === 'backspace') && info.selection && !side) { e.preventDefault(); paint?.deleteSelection() }
     if (key === '-' || key === '+') advanceZoom(key === '-' ? -1 : 1)
     const next = toolGroups.flatMap(g => [...g.items]).find(item => item.shortcut && item.shortcut.toLowerCase() === key)
-    if (next && !side) tool = next.id
+    if (next && !side) pickTool(next.id)
   }
   async function onPaste(e: ClipboardEvent) {
     if (!info.ready || !paint || e.defaultPrevented || textControl(e.target) || showingDialog || providerDialog || side) return
@@ -312,7 +316,7 @@
         <div class="tool-row">
           {#each group.items as item (item.id)}
             {@const Icon = item.icon}
-            <ToolbarButton class={'icon ' + (tool === item.id ? 'selected' : '')} aria-label={item.label} aria-pressed={tool === item.id} title={item.label + (item.shortcut ? ' ('+item.shortcut+')' : '')} onclick={() => tool = item.id}><Icon size={18} strokeWidth={1.75}/></ToolbarButton>
+            <ToolbarButton class={'icon ' + (tool === item.id ? 'selected' : '')} aria-label={item.label} aria-pressed={tool === item.id} title={item.label + (item.shortcut ? ' ('+item.shortcut+')' : '')} onclick={() => pickTool(item.id)}><Icon size={18} strokeWidth={1.75}/></ToolbarButton>
           {/each}
           {#if group.label === '选区'}
             <ToolbarButton class="icon" aria-label="复制选区" title="复制选区" disabled={!info.selection} onclick={() => paint?.copy()}><Copy size={17}/></ToolbarButton>
@@ -365,7 +369,7 @@
 
   <footer class="statusbar">
     <div class="status-left">
-      <span class="current-tool" title={tool === 'pan' ? '拖到边缘可扩展画布' : undefined}>{#if tool === 'pan'}<Hand size={13}/>{:else}<Pencil size={13}/>{/if} {shownTool()}</span>
+      <span class="current-tool" title={tool === 'pan' ? '拖到边缘可扩展画布' : tool==='select' ? '拖选区内或用方向键可移动，按住 Shift 拖动可重新框选' : undefined}>{#if tool === 'pan'}<Hand size={13}/>{:else}<Pencil size={13}/>{/if} {shownTool()}</span>
       <span class="status-sep"></span>
       <span>{info.width} × {info.height} px</span>
       {#if info.selection}<span class="selection-status">选区 {info.selection.width} × {info.selection.height}</span>{/if}

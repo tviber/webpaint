@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { example, localDraft, triangleLayout, parseVisionOutput, analyzeCrop, variant, visionEndpoint } from './model.ts'
+import { example, localDraft, triangleLayout, mergeRecognizedInputs, recognizedInputs, emptyDraft, parseVisionOutput, analyzeCrop, variant, visionEndpoint } from './model.ts'
 
 test('the reference example deterministically reconstructs the 6–8–10 triangle', () => {
   const result = localDraft(example)
@@ -106,4 +106,36 @@ test('retries with max_completion_tokens only on an explicit unsupported-paramet
     })
   assert.deepEqual(calls,['old','new'])
   assert.equal(recognition.transcription,'你好')
+})
+
+
+test('recognition fills all available inputs but never attaches answers to a conflicting manual question',()=>{
+  const incoming=parseVisionOutput(JSON.stringify({title:'练习',question:'求 x',givens:'x+2=4',target:'x',answer:'2',reasoning:'两边减去 2'}))
+  const initial=mergeRecognizedInputs(emptyDraft(),recognizedInputs(incoming),new Set(),new Set())
+  assert.deepEqual(initial.changed,['title','question','givens','target','answer','reasoning'])
+  assert.equal(initial.draft.answer,'2')
+  const manuallyCleared={...initial.draft,answer:''}
+  const preserved=mergeRecognizedInputs(manuallyCleared,recognizedInputs(incoming),new Set(['answer']),initial.auto)
+  assert.equal(preserved.draft.answer,'')
+  const conflicting=mergeRecognizedInputs(emptyDraft('一个不相关的问题'),recognizedInputs(incoming),new Set(),new Set())
+  assert.equal(conflicting.draft.question,'一个不相关的问题')
+  assert.equal(conflicting.draft.answer,'')
+  assert.equal(conflicting.draft.givens,'')
+  const explicit=mergeRecognizedInputs({...conflicting.draft,answer:'原答案'},recognizedInputs({...incoming,answer:''}),new Set(),new Set(),true)
+  assert.equal(explicit.draft.question,'求 x')
+  assert.equal(explicit.draft.answer,'')
+})
+
+test('a diagram fills its title and observed relationships, but not missing exercise fields',()=>{
+  const bounds={x:10,y:20,width:100,height:60}
+  const report=parseVisionOutput(JSON.stringify({title:'流程图',answer:'不应出现在纯图里',diagram:{
+    nodes:[{id:'first',label:'开始',shape:'box',bounds},{id:'last',label:'结束',shape:'box',bounds:{...bounds,y:240}}],
+    edges:[{from:'first',to:'last',arrow:true}],
+  }}))
+  const prefill=recognizedInputs(report)
+  assert.equal(prefill.title,'流程图')
+  assert.match(prefill.givens,/开始/)
+  assert.match(prefill.givens,/结束/)
+  assert.equal(prefill.question,'')
+  assert.equal(prefill.answer,'')
 })

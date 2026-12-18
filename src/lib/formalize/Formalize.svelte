@@ -3,9 +3,9 @@
   import { Button } from '@ui-sdk/svelte/button'
   import RecognitionPreview from './RecognitionPreview.svelte'
   import { connectionMode } from '../providers/transport'
-  import type { CropEvidence } from './scene'
+  import { cleanScene, type CropEvidence } from './scene'
   import { Tabs, TabsList, TabsTab, TabsPanel } from '@ui-sdk/svelte/tabs'
-  import { analyzeCrop, cleanTriangle, emptyDraft, example, localDraft, diagramSize, triangleLabels, triangleLayout, trianglePNG, variant, visionEndpoint, type Card, type Draft, type Recognition, type VisionSettings } from './model'
+  import { analyzeCrop, cleanTriangle, emptyDraft, example, localDraft, mergeRecognizedInputs, recognizedInputs, diagramSize, triangleLabels, triangleLayout, trianglePNG, variant, visionEndpoint, type Card, type Draft, type DraftField, type Recognition, type VisionSettings } from './model'
 
   let { image, onclose, sourceText = '', evidence, provider, onsettings, oninsert }: {
     image: string; onclose: () => void; sourceText?: string; evidence?:CropEvidence;
@@ -26,6 +26,10 @@
   let dirty = $state(false)
   let busy = $state(false)
   let report = $state<Recognition|null>(null)
+  let busyKind=$state<'recognize'|'exercise'>('recognize')
+  let touched=new Set<DraftField>()
+  let autoFields=new Set<DraftField>()
+  const showDiagramFields=$derived(!!report?.diagram&&!draft.question)
   let aborter: AbortController | undefined
   let sequence = 0
   let previousTarget:VisionSettings|null=null
@@ -77,6 +81,7 @@
     const local=nextText?localDraft(nextText):null
     draft=local?.triangle?local:emptyDraft()
     report=null
+    touched.clear();autoFields.clear()
     status = ''
     error = ''
     dirty = !!local?.triangle
@@ -88,6 +93,7 @@
     if (!text.trim()) return
     cancelAnalysis()
     draft = localDraft(text)
+    touched.clear();autoFields.clear()
     dirty = true
     error = ''
     status = draft.triangle ? '已提取题干和三角形。' : '已填入题干。'
@@ -97,24 +103,50 @@
     tab = 'draft'
     recognizeText(example)
   }
-  async function runVision() {
-    const chosen=provider
-    if (!crop || busy || !chosen) return
+  function mark(field:DraftField) {
+    touched.add(field)
+    autoFields.delete(field)
+    dirty=true
+  }
+  function fillReport(result:Recognition,replace=false) {
+    const merged=mergeRecognizedInputs(draft,recognizedInputs(result),touched,autoFields,replace)
+    if(merged.changed.length){
+      draft=merged.draft
+      autoFields=merged.auto
+      if(replace)for(const key of merged.changed)touched.delete(key)
+      dirty=true
+    }
+    return merged
+  }
+  function tweakLabel(id:string,label:string){
+    const node=report?.diagram?.nodes.find(n=>n.id===id)
+    if(!report||!node)return
+    node.label=label
+    dirty=true
+    if(!report.question)fillReport(report)
+  }
+  async function runVision(intent:'recognize'|'exercise'='recognize') {
+    const chosen=provider, seed=report
+    const options=intent==='exercise'&&seed?.diagram?{generateFrom:$state.snapshot(seed.diagram)}:undefined
+    if (!crop || busy || !chosen || (intent==='exercise'&&!options)) return
     cancelAnalysis()
     aborter = new AbortController()
     const id = sequence, current = aborter
     const timeout = setTimeout(() => current.abort(), 40_000)
     busy = true
+    busyKind=intent
     error = ''
-    status = '正在识别选区…'
+    status = options?'正在根据图形出题…':'正在识别选区…'
     try {
-      const result = await analyzeCrop(crop, chosen, current.signal, fetch, cropEvidence)
+      const result = await analyzeCrop(crop, chosen, current.signal, fetch, cropEvidence, options)
       if (id !== sequence) return
-      report=result
-      status = '识别完成。'
+      report=options?{...result,diagram:seed?.diagram??null,transcription:seed?.transcription??''}:result
+      const {changed,held}=fillReport(report)
+      const summary=options?'已生成题卡草稿。':!result.question&&result.diagram?'已识别图形，未见原题。':'识别完成。'
+      status=summary+(changed.length?`已填入 ${changed.length} 项。`:'')+(held?'原有内容已保留。':'')
     } catch (e) {
       if (id !== sequence) return
-      error = current.signal.aborted ? '识别超时，请重试。' : e instanceof Error ? e.message : '识别失败。'
+      error = current.signal.aborted ? '等待超时，请重试。' : e instanceof Error ? e.message : '识别失败。'
       status = ''
     } finally {
       clearTimeout(timeout)
@@ -122,11 +154,9 @@
     }
   }
   function applyReport() {
-    if(!report?.question)return
-    const {transcription:_text,diagram:_diagram,...next}=report
-    draft=next
-    dirty=true
-    status='已填入题卡。'
+    if(!report)return
+    const {changed}=fillReport(report,true)
+    status=changed.length?'已填入题卡。':'题卡已是当前识别结果。'
   }
   function persist(next: Card[]): boolean {
     try {
@@ -152,7 +182,7 @@
     return output.toDataURL('image/jpeg', .8)
   }
   async function saveCard() {
-    if (!draft.question.trim() || busy) return
+    if ((!draft.question.trim()&&!report?.diagram) || busy) return
     const id = sequence
     const picked = $state.snapshot(draft)
     if (picked.triangle && !cleanTriangle(picked.triangle)) {
@@ -166,7 +196,9 @@
     const now = Date.now()
     const card: Card = {
       id: rc?.id ?? crypto.randomUUID(), image: source, createdAt: rc?.createdAt ?? now, revisedAt: now, parentId,
-      draft: { ...picked, title: picked.title.trim() || '未命名题卡', question: picked.question.trim(), triangle: cleanTriangle(picked.triangle) },
+      draft: { ...picked, title: picked.title.trim() || (report?.diagram?'未命名图卡':'未命名题卡'),
+        question: picked.question.trim(), triangle: cleanTriangle(picked.triangle) },
+      ...(report?.diagram?{scene:$state.snapshot(report.diagram),transcription:report.transcription}:{}),
     }
     if (persist([card, ...saved.filter(c => c.id !== card.id)])) {
       revision = card.id
@@ -178,7 +210,9 @@
   }
   function loadCard(card: Card) {
     cancelAnalysis()
-    report=null
+    touched.clear();autoFields.clear()
+    const scene=cleanScene(card.scene)
+    report=scene?{...card.draft,diagram:scene,transcription:typeof card.transcription==='string'?card.transcription:''}:null
     crop = card.image
     cropEvidence=undefined
     draft = { ...card.draft, triangle: card.draft.triangle ? { ...card.draft.triangle } : null }
@@ -194,6 +228,7 @@
     if (dirty || !revision) return
     const next = variant(draft)
     if (!next) return
+    touched.clear();autoFields.clear()
     parentId = revision
     revision = undefined
     draft = { ...next, title: `${draft.title} · 同类题` }
@@ -238,9 +273,9 @@
           {#if provider}
             <div class="model-line"><strong>{provider.providerName}</strong><span>{provider.model}</span>{#if connectionMode(provider)==='relay'}<span>经 WebPaint 转发</span>{/if}</div>
             {#if busy}
-              <Button type="button" onclick={() => { cancelAnalysis(); status = '已取消识别。' }}>取消识别</Button>
+              <Button type="button" onclick={() => { cancelAnalysis(); status = busyKind==='exercise'?'已取消出题。':'已取消识别。' }}>{busyKind==='exercise'?'取消出题':'取消识别'}</Button>
             {:else}
-              <Button type="button" class="primary" disabled={!host} onclick={runVision}>发送到 {host} 并识别</Button>
+              <Button type="button" class="primary" disabled={!host} onclick={()=>runVision()}>发送到 {host} 并识别</Button>
             {/if}
             {#if onsettings}<Button type="button" onclick={onsettings}>更换模型</Button>{/if}
           {:else}
@@ -250,11 +285,13 @@
         </div>
         {#if report}
           {#key report}
-            <RecognitionPreview {report} onapply={applyReport} onlabel={(id,label)=>{
-              const node=report?.diagram?.nodes.find(n=>n.id===id)
-              if(node)node.label=label
-            }}/>
+            <RecognitionPreview {report} onapply={applyReport} onlabel={tweakLabel} />
           {/key}
+          {#if showDiagramFields&&provider}
+            <div class="diagram-actions">
+              <Button type="button" disabled={busy||!host} onclick={()=>runVision('exercise')}>根据图形出题</Button>
+            </div>
+          {/if}
         {/if}
       {/if}
 
@@ -267,18 +304,19 @@
         </div>
       </details>
 
-      <form class="editor" onsubmit={(event) => { event.preventDefault(); void saveCard() }} oninput={() => { dirty = true }}>
-        <div class="section-title"><strong>题卡内容</strong></div>
-        <label>标题 <input bind:value={draft.title} maxlength="80" /></label>
-        <label>题干 <textarea rows="3" bind:value={draft.question} maxlength="1600" required></textarea></label>
-        <label>已知条件 <textarea rows="2" bind:value={draft.givens} maxlength="1600"></textarea></label>
-        <label>所求 <input bind:value={draft.target} maxlength="500" /></label>
-        <details>
+      <form class="editor" onsubmit={(event) => { event.preventDefault(); void saveCard() }}>
+        <div class="section-title"><strong>{showDiagramFields?'图卡内容':'题卡内容'}</strong></div>
+        <label>标题 <input bind:value={draft.title} oninput={()=>mark('title')} maxlength="80" /></label>
+        <label>题干 <textarea rows="3" bind:value={draft.question} oninput={()=>mark('question')} placeholder={showDiagramFields?'原图未见题干':''} maxlength="1600" required={!report?.diagram}></textarea></label>
+        <label>已知条件 <textarea rows="2" bind:value={draft.givens} oninput={()=>mark('givens')} maxlength="1600"></textarea></label>
+        <label>所求 <input bind:value={draft.target} oninput={()=>mark('target')} maxlength="500" /></label>
+        <details open={!!(draft.answer||draft.reasoning)}>
           <summary>答案与解析</summary>
-          <label>答案 <input bind:value={draft.answer} maxlength="500" /></label>
-          <label>解析 <textarea rows="2" bind:value={draft.reasoning} maxlength="1600"></textarea></label>
+          <label>答案 <input bind:value={draft.answer} oninput={()=>mark('answer')} maxlength="500" /></label>
+          <label>解析 <textarea rows="2" bind:value={draft.reasoning} oninput={()=>mark('reasoning')} maxlength="1600"></textarea></label>
         </details>
-        <details open={!!draft.triangle}>
+        {#if !showDiagramFields || draft.triangle}
+        <details open={!!draft.triangle} oninput={()=>mark('triangle')}>
           <summary>直角三角形配图</summary>
           {#if draft.triangle}
             <div class="inline">
@@ -301,15 +339,16 @@
               {#if !layout.actualRatio || drawing.rise === null || drawing.run === null}<p class="hint">不按比例绘制</p>{/if}
               {#if oninsert}<button type="button" class="insert" onclick={insertDiagram}>插入画布</button>{/if}
             {/if}
-            <button class="quiet" type="button" onclick={() => { draft.triangle = null; dirty = true }}>移除配图</button>
+            <button class="quiet" type="button" onclick={() => { draft.triangle = null; mark('triangle') }}>移除配图</button>
           {:else}
-            <button type="button" onclick={() => { draft.triangle = { corner: 'C', vertical: 'A', horizontal: 'B', rise: null, run: null }; dirty = true }}>添加配图</button>
+            <button type="button" onclick={() => { draft.triangle = { corner: 'C', vertical: 'A', horizontal: 'B', rise: null, run: null }; mark('triangle') }}>添加配图</button>
           {/if}
         </details>
+        {/if}
         {#if revision && !dirty && variant(draft)}
           <button type="button" onclick={makeVariant}>生成同类题</button>
         {/if}
-        <button class="primary save" type="submit" disabled={!draft.question.trim() || busy}>{revision ? '保存修改' : '保存题卡'}</button>
+        <button class="primary save" type="submit" disabled={(!draft.question.trim()&&!report?.diagram)||busy}>{revision?'保存修改':showDiagramFields?'保存图卡':'保存题卡'}</button>
       </form>
     </TabsPanel>
 
@@ -323,7 +362,7 @@
         <article class="saved-card">
           <button type="button" class="card-button" onclick={() => loadCard(card)}>
             {#if card.image}<img src={card.image} alt="" />{/if}
-            <span class="saved-title"><strong>{card.draft.title}</strong><small>{card.draft.question}</small></span>
+            <span class="saved-title"><strong>{card.draft.title}</strong><small>{card.draft.question||(card.scene?`${card.scene.nodes.length} 个节点 · ${card.scene.edges.length} 条连线`:'图卡')}</small></span>
           </button>
           {#if card.parentId}
             {@const parent = saved.find(c => c.id === card.parentId)}
@@ -362,6 +401,7 @@
   .vision-controls { display:flex; flex-wrap:wrap; align-items:center; gap:6px; }
   .vision-controls span { color:var(--muted); }
   .model-line { flex-basis:100%; display:flex; align-items:baseline; gap:7px; flex-wrap:wrap; overflow-wrap:anywhere; }
+  .diagram-actions { display:flex; justify-content:flex-end; margin:0 0 8px; }
   .editor { border-top: 1px solid var(--line); margin-top: 13px; padding-top: 12px; }
   .source { border: 1px solid var(--line); border-radius: 8px; padding: 10px; background: #f7f9fc; margin-bottom: 12px; }
   .source img { display: block; max-width: 100%; width: 100%; max-height: 145px; object-fit: contain; margin: 8px auto 0; background: white; border-radius: 3px; }

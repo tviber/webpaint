@@ -68,3 +68,80 @@ export function evidenceText(evidence:CropEvidence|undefined):string {
   }
   return JSON.stringify({imagePixels:{width,height},canvasText:notes})
 }
+
+/** Ground labels by crop coordinates, not text similarity or model ordering. */
+export function groundSceneLabels(scene:Scene,evidence?:CropEvidence):Scene {
+  if(!evidence||!Number.isSafeInteger(evidence.width)||!Number.isSafeInteger(evidence.height)||
+    evidence.width<1||evidence.height<1)return scene
+  const {width,height}=evidence
+  const notes=evidence.notes.flatMap(({text,rect})=>{
+    const {x,y,width:w,height:h}=rect
+    if(!text.trim()||[x,y,w,h].some(n=>!Number.isSafeInteger(n))||
+      x<0||y<0||w<1||h<1||x+w>width||y+h>height)return []
+    return [{text:text.trim(),x:x/width*1000,y:y/height*1000,
+      right:(x+w)/width*1000,bottom:(y+h)/height*1000}]
+  })
+  type Note=typeof notes[number]
+  const overlaps=(n:Note,b:Rect)=>n.x<b.x+b.width&&n.right>b.x&&n.y<b.y+b.height&&n.bottom>b.y
+  const contains=(n:Note,b:Rect)=>n.x>=b.x&&n.y>=b.y&&n.right<=b.x+b.width&&n.bottom<=b.y+b.height
+  const hits=new Map<string,Note[]>()
+  const count=new Map<Note,number>()
+  for(const node of scene.nodes){
+    const matches=notes.filter(note=>overlaps(note,node.bounds))
+    for(const note of matches)count.set(note,(count.get(note)??0)+1)
+    hits.set(node.id,matches)
+  }
+  let changed=false
+  const nodes=scene.nodes.map(node=>{
+    const matches=hits.get(node.id)??[]
+    if(matches.length!==1)return node
+    const [note]=matches
+    if(count.get(note)!==1||!contains(note,node.bounds)||note.text.length>180||note.text===node.label)return node
+    changed=true
+    return {...node,label:note.text}
+  })
+  return changed?{...scene,nodes}:scene
+}
+
+const forFacts=(label:string)=>label.trim().replace(/\s+/gu,' ')
+const brief=(label:string,max:number)=>{
+  if(label.length<=max)return label
+  let value=''
+  for(const char of label){
+    if(value.length+char.length>=max)break
+    value+=char
+  }
+  return value+'…'
+}
+function factList(entries:string[],max:number){
+  let result=''
+  for(const entry of entries){
+    const next=result?result+'；'+entry:entry
+    if(next.length>max-2)return result?result+'；…':'…'
+    result=next
+  }
+  return result
+}
+
+/** Report observable facts only; no domain inference or edge direction invented. */
+export function describeScene(scene:Scene):string {
+  if(!scene.nodes.length)return ''
+  const nodes=[...scene.nodes].sort((a,b)=>
+    a.bounds.y-b.bounds.y||a.bounds.x-b.bounds.x||(a.id<b.id?-1:a.id===b.id?0:1))
+  const labels=nodes.map(node=>brief(forFacts(node.label),72))
+  const counts=new Map<string,number>()
+  for(const label of labels)counts.set(label,(counts.get(label)??0)+1)
+  const names=new Map(nodes.map((node,index)=>{
+    const label=labels[index]
+    const ordinal='节点 '+(index+1)
+    return [node.id,label ? (counts.get(label)!>1?ordinal:'')+'「'+label+'」' : ordinal]
+  }))
+  const edges=scene.edges.filter(edge=>names.has(edge.from)&&names.has(edge.to))
+  const summary='图中有 '+nodes.length+' 个节点、'+edges.length+' 条连线。'
+  const nodeList='\n节点：'+factList([...names.values()],edges.length?515:1500)
+  const edgeList=edges.map(edge=>{
+    const label=brief(forFacts(edge.label),50)
+    return names.get(edge.from)+(edge.arrow?' → ':' — ')+names.get(edge.to)+(label?'（'+label+'）':'')
+  })
+  return summary+nodeList+(edges.length?'\n连线：'+factList(edgeList,1600-summary.length-nodeList.length-4):'')
+}
