@@ -13,7 +13,9 @@
 
   type Note = { rect:Rect; text:string };
   type Frame = { pixels:ImageData; notes:Note[] };
-  type Gesture = { id:number; start:Point; previous:Point; tool:Tool; before?:Frame; moved?:Rect; image?:HTMLCanvasElement };
+  type SelectionMove = { source:Rect; destination:Rect; image:HTMLCanvasElement };
+  type Gesture = { id:number; start:Point; previous:Point; tool:Tool; before?:Frame; move?:SelectionMove };
+  const samePosition=(a:Point,b:Point)=>a.x===b.x&&a.y===b.y;
   let canvas:HTMLCanvasElement;
   let overlay:HTMLCanvasElement;
   let width=$state(960), height=$state(600);
@@ -120,10 +122,13 @@
     if(!overlay)return;
     const ctx=top();ctx.clearRect(0,0,width,height);
     const g=gesture;
-    if(g?.moved && g.image){
-      ctx.fillStyle=background;ctx.fillRect(g.moved.x,g.moved.y,g.moved.width,g.moved.height);
-      ctx.drawImage(g.image,g.previous.x,g.previous.y);
-      selectionBox(ctx,{...g.moved,x:g.previous.x,y:g.previous.y});
+    if(g?.move){
+      const {source,destination,image}=g.move;
+      if(!samePosition(source,destination)){
+        ctx.fillStyle=background;ctx.fillRect(source.x,source.y,source.width,source.height);
+        ctx.drawImage(image,destination.x,destination.y);
+      }
+      selectionBox(ctx,destination);
     }else if(g?.tool==='select') selectionBox(ctx,bounds(g.start,g.previous));
     else if(g&&shapes.includes(g.tool)){
       configure(ctx,g.tool);shape(ctx,g.tool,g.start,g.previous,filled,activeWidth(g.tool));
@@ -183,7 +188,7 @@
     const move=tool==='select' && selection && has(selection,at) && !e.shiftKey ? {...selection}:undefined;
     if(tool==='select'&&!move){selection=null;update();}
     const g:Gesture={id:e.pointerId,start:at,previous:at,tool,
-      ...(move?{moved:move,image:imageAt(move)}:{}),
+      ...(move?{move:{source:move,destination:move,image:imageAt(move)}}:{}),
       ...(pen.includes(tool)?{before:snapshot()}:{}),
     };
     gesture=g;overlay.setPointerCapture(e.pointerId);
@@ -192,13 +197,15 @@
   }
   function sample(g:Gesture,e:PointerEvent){
     const p=artPoint(e,g.tool==='select');
-    if(g.moved){
-      g.previous={
-        x:limit(g.moved.x+p.x-g.start.x,0,width-g.moved.width),
-        y:limit(g.moved.y+p.y-g.start.y,0,height-g.moved.height),
+    if(g.move){
+      const {source}=g.move;
+      g.move.destination={
+        ...source,
+        x:limit(source.x+p.x-g.start.x,0,width-source.width),
+        y:limit(source.y+p.y-g.start.y,0,height-source.height),
       };
     }else{
-      if(pen.includes(g.tool)&&(p.x!==g.previous.x||p.y!==g.previous.y))stroke(g.tool,g.previous,p);
+      if(pen.includes(g.tool)&&!samePosition(p,g.previous))stroke(g.tool,g.previous,p);
       g.previous=p;
     }
   }
@@ -214,20 +221,20 @@
   }
   function pointerUp(e:PointerEvent){
     const g=gesture;if(!g||g.id!==e.pointerId)return;
-    if(!g.moved || g.previous!==g.start || artPoint(e,true).x!==g.start.x || artPoint(e,true).y!==g.start.y)sample(g,e);
+    // Commit the selection where it was previewed. Release coordinates can
+    // disagree with the last move; they must not reposition an already drawn patch.
+    if(!g.move)sample(g,e);
     gesture=null;release(e);
-    if(g.moved && g.image){
-      const to=g.previous===g.start ? {x:g.moved.x,y:g.moved.y}:g.previous;
-      if(to.x!==g.moved.x||to.y!==g.moved.y){
+    if(g.move){
+      const {source,destination,image}=g.move;
+      if(!samePosition(source,destination)){
         operation(()=>{
-          const r=g.moved!,dest={...r,...to};
-          // Retain text completely inside the moved patch only.
-          const moving=notes.filter(n=>contains(r,n.rect));
-          forgetWithin(r);forgetWithin(dest);
-          fillBackground(context(),r);
-          context().drawImage(g.image!,to.x,to.y);
-          notes.push(...moving.map(n=>({text:n.text,rect:translate(n.rect,{x:to.x-r.x,y:to.y-r.y})})));
-          selection=dest;
+          const moving=notes.filter(n=>contains(source,n.rect));
+          forgetWithin(source);forgetWithin(destination);
+          fillBackground(context(),source);
+          context().drawImage(image,destination.x,destination.y);
+          notes.push(...moving.map(n=>({text:n.text,rect:translate(n.rect,{x:destination.x-source.x,y:destination.y-source.y})})));
+          selection=destination;
         });
       }else drawOverlay();
       return;

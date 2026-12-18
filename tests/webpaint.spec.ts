@@ -211,3 +211,97 @@ test('fields use a single edge and keyboard focus stays visible', async ({page})
     outline:'rgb(55, 111, 179)', offset:'2px', width:'1px'
   })
 })
+
+async function selectedBrush(page: Page) {
+  await page.goto('/')
+  await drag(page,[.25,.25],[.255,.255])
+  await page.keyboard.press('s')
+  await drag(page,[.23,.23],[.29,.29])
+  const overlay = page.getByLabel('画布工具',{exact:true})
+  const box = (await overlay.boundingBox())!
+  const at = (x: number, y: number) => ({x:box.x+x,y:box.y+y})
+  return {overlay,at}
+}
+
+test('clicking inside a selection does not jump the preview to the grab point', async ({page}) => {
+  const {overlay,at} = await selectedBrush(page)
+  const preview = () => overlay.evaluate((c: HTMLCanvasElement) => c.toDataURL())
+  const before = await preview()
+  await page.mouse.move(at(242,152).x,at(242,152).y)
+  await page.mouse.down()
+  expect((await preview()) === before).toBe(true)
+  await page.mouse.up()
+  expect((await preview()) === before).toBe(true)
+})
+
+test('selection drop keeps its visible preview when release reports stale coordinates', async ({page}) => {
+  const {overlay,at} = await selectedBrush(page)
+  const source = await canvasPatch(page,242,152)
+  const white = [255,255,255,255]
+  expect(source).not.toEqual(white)
+  await overlay.evaluate(node => {
+    // Simulate a pointerup carrying the original coordinates despite recent pointermove events.
+    node.addEventListener('pointerdown', down => {
+      node.addEventListener('pointerup', up => {
+        if (!up.isTrusted || up.pointerId !== down.pointerId) return
+        up.stopImmediatePropagation()
+        node.dispatchEvent(new PointerEvent('pointerup',{
+          bubbles:true, pointerId:down.pointerId, pointerType:down.pointerType,
+          clientX:down.clientX,clientY:down.clientY
+        }))
+      }, {capture:true,once:true})
+    }, {once:true})
+  })
+  const from = at(242,152), to = at(442,312)
+  await page.mouse.move(from.x,from.y)
+  await page.mouse.down()
+  await page.mouse.move(to.x,to.y,{steps:8})
+  expect(await overlay.evaluate((c:HTMLCanvasElement) =>
+    [...c.getContext('2d')!.getImageData(442,312,1,1).data])).toEqual(source)
+  await page.mouse.up()
+  expect(await canvasPatch(page,442,312)).toEqual(source)
+  expect(await canvasPatch(page,242,152)).toEqual(white)
+  await page.keyboard.press('Control+z')
+  expect(await canvasPatch(page,242,152)).toEqual(source)
+  expect(await canvasPatch(page,442,312)).toEqual(white)
+})
+
+test('dragging a zoomed selection to the edge keeps the moved pixels', async ({page}) => {
+  const {overlay} = await selectedBrush(page)
+  await page.getByRole('button',{name:'缩小',exact:true}).click()
+  await expect(overlay).toHaveCSS('width','720px')
+  const source = await canvasPatch(page,242,152)
+  const white = [255,255,255,255]
+  expect(source).not.toEqual(white)
+  await drag(page,[242/960,152/600],[1.04,1.04])
+  // The selection is 58×36 and the grabbed pixel is 22×14 from its top left.
+  expect(await canvasPatch(page,924,578)).toEqual(source)
+  expect(await canvasPatch(page,242,152)).toEqual(white)
+})
+
+test('cancelled selection drag does not overwrite pixels or the selection', async ({page}) => {
+  const {overlay,at} = await selectedBrush(page)
+  const source = await canvasPatch(page,242,152)
+  const white = [255,255,255,255]
+  expect(source).not.toEqual(white)
+  await overlay.evaluate(node => {
+    node.addEventListener('pointerdown', down => {
+      node.addEventListener('pointermove', () => {
+        node.dispatchEvent(new PointerEvent('pointercancel',{bubbles:true,pointerId:down.pointerId}))
+      }, {once:true})
+    }, {once:true})
+  })
+  const from = at(242,152), to = at(442,312)
+  await page.mouse.move(from.x,from.y)
+  await page.mouse.down()
+  await page.mouse.move(to.x,to.y)
+  await page.mouse.up()
+  expect(await canvasPatch(page,242,152)).toEqual(source)
+  expect(await canvasPatch(page,442,312)).toEqual(white)
+  // The original selection can still be dragged after a cancellation.
+  await page.mouse.move(from.x,from.y)
+  await page.mouse.down()
+  await page.mouse.move(to.x,to.y,{steps:8})
+  await page.mouse.up()
+  expect(await canvasPatch(page,442,312)).toEqual(source)
+})
