@@ -439,5 +439,5 @@
   canvas { position:absolute;inset:0;width:100%;height:100%;display:block; }
   .illustration { pointer-events:none; }
   .input { touch-action:none; }
-  .input:focus-visible { outline:2px solid #2859dd;outline-offset:2px; }
+  .input:focus-visible { outline-offset:-1px; }
 </style>

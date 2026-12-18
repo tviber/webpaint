@@ -316,7 +316,6 @@
   .workspace button { border: 1px solid var(--line); background: #fff; color: inherit; border-radius: 6px; padding: 6px 9px; margin: 0; min-height: 30px; cursor: pointer; overflow-wrap: anywhere; }
   .workspace button:hover:not(:disabled) { background: #f0f5ff; }
   .workspace button:disabled { opacity: .55; cursor: not-allowed; }
-  .workspace button:focus-visible, .workspace input:focus-visible, .workspace textarea:focus-visible, summary:focus-visible { outline: 2px solid #2d65d3; outline-offset: 2px; }
   .workspace .close { width: 32px; min-width: 32px; height: 32px; font-size: 21px; line-height: 1; padding: 0; }
   .workspace .primary { color: white; border-color: #245bbb; background: #245bbb; font-weight: 650; }
   .workspace .primary:hover:not(:disabled) { background: #194991; }

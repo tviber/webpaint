@@ -171,3 +171,43 @@ test('native clipboard uses its latest image and leaves text inputs alone', asyn
   await expect(field).toHaveValue('native text')
   expect(await canvasPatch(page,0,0)).toEqual([202,48,74,255])
 })
+
+test('fields use a single edge and keyboard focus stays visible', async ({page}) => {
+  await page.goto('/')
+  await useExample(page)
+  const title = page.getByLabel('标题',{exact:true})
+  const question = page.getByLabel('题干',{exact:true})
+  const givens = page.getByLabel('已知条件',{exact:true})
+  const focusStyle = (node: Element) => {
+    const style = getComputedStyle(node)
+    return {border: style.borderTopColor, outline: style.outlineColor,
+      offset: style.outlineOffset, width: style.outlineWidth, shadow: style.boxShadow}
+  }
+  const resting = await givens.evaluate(focusStyle)
+  await title.click()
+  expect(await title.evaluate(focusStyle)).toMatchObject({
+    border:'rgb(55, 111, 179)', outline:'rgba(0, 0, 0, 0)', offset:'0px'
+  })
+  await page.keyboard.press('Tab')
+  await expect(question).toBeFocused()
+  await page.keyboard.press('Tab')
+  await expect(givens).toBeFocused()
+  expect(await givens.evaluate(focusStyle)).toMatchObject({
+    border:'rgb(55, 111, 179)', outline:'rgba(0, 0, 0, 0)', offset:'0px'
+  })
+  expect(resting.border).not.toBe((await givens.evaluate(focusStyle)).border)
+  expect((await givens.evaluate(focusStyle)).shadow).not.toBe('none')
+  if (process.env.WEBPAINT_SHOTS) {
+    await givens.screenshot({path:process.env.WEBPAINT_SHOTS + '/webpaint-field-focus.png'})
+  }
+
+  await page.emulateMedia({forcedColors:'active'})
+  expect((await givens.evaluate(focusStyle)).outline).not.toBe('rgba(0, 0, 0, 0)')
+  await page.emulateMedia({forcedColors:'none'})
+
+  const close = page.getByRole('button',{name:'关闭题卡'})
+  await close.focus()
+  expect(await close.evaluate(focusStyle)).toMatchObject({
+    outline:'rgb(55, 111, 179)', offset:'2px', width:'1px'
+  })
+})
