@@ -32,7 +32,7 @@ test('unknown, contradictory or unitful input stays a manual draft', () => {
 
 test('semantic parser rejects empty output, never accepts model-generated SVG as a diagram', () => {
   assert.throws(() => parseVisionOutput('{"title":"bad","question":""}'), /没有识别/)
-  assert.throws(() => parseVisionOutput('not a JSON object'), /结构化/)
+  assert.throws(() => parseVisionOutput('not a JSON object'), /无法读取/)
   assert.equal(parseVisionOutput('```json\n{"question":"test", "triangle":{"corner":"<svg>", "vertical":"B", "horizontal":"C"}}\n```').triangle, null)
   assert.equal(parseVisionOutput('{"question":"test", "triangle":{"corner":"A", "vertical":"B", "horizontal":"C", "run":0}}').triangle!.run, null)
 })

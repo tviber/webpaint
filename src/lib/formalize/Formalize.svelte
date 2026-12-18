@@ -69,7 +69,7 @@
     draft = localDraft(text)
     dirty = true
     error = ''
-    status = draft.triangle ? '已按题干提取信息，可继续校对。' : '已填入题干。没有识别出可自动求解的直角三角形，请手动补充。'
+    status = draft.triangle ? '已提取题干和三角形。' : '已填入题干。'
   }
   function tryExample() {
     reset('', example)
@@ -91,7 +91,7 @@
       if (id !== sequence) return
       draft = result
       dirty = true
-      status = '已识别，保存前请核对题干、答案和配图。'
+      status = '识别完成。'
     } catch (e) {
       if (id !== sequence) return
       error = current.signal.aborted ? '识别超时，请重试。' : e instanceof Error ? e.message : '识别失败。'
@@ -106,7 +106,7 @@
       localStorage.setItem(storageKey, JSON.stringify(next))
       saved = next
       return true
-    } catch { error = '本地空间不足，未写入。可删去旧题卡，当前草稿仍保留。'; return false }
+    } catch { error = '存储空间不足。删除旧题卡后再保存。'; return false }
   }
   async function thumbnail(data: string): Promise<string> {
     if (!data || data.length < 100_000) return data
@@ -129,12 +129,12 @@
     const id = sequence
     const picked = $state.snapshot(draft)
     if (picked.triangle && !cleanTriangle(picked.triangle)) {
-      error = '配图的三个顶点必须是不同的字母标签。'
+      error = '三个顶点请用不同的字母。'
       return
     }
     const rc = saved.find(c => c.id === revision)
     let source: string
-    try { source = await thumbnail(crop) } catch { error = '无法保留来源图。请重新框选。'; return }
+    try { source = await thumbnail(crop) } catch { error = '选区图保存失败，请重新框选。'; return }
     if (id !== sequence) return
     const now = Date.now()
     const card: Card = {
@@ -146,7 +146,7 @@
       draft = card.draft
       dirty = false
       error = ''
-      status = '已保存到本机题卡。'
+      status = '题卡已保存。'
     }
   }
   function loadCard(card: Card) {
@@ -169,14 +169,14 @@
     revision = undefined
     draft = { ...next, title: `${draft.title} · 同类题` }
     dirty = true
-    status = '已生成同类题草稿，保留原题来源。'
+    status = '已生成同类题。'
   }
   async function insertDiagram() {
     if (!drawing || !oninsert) return
     try {
       await oninsert(await trianglePNG(drawing))
       error = ''
-      status = '已将重绘图插入原图右侧。'
+      status = '配图已插入原图右侧。'
     } catch { error = '未能插入重绘图。' }
   }
   function removeCard(id: string) {
@@ -189,31 +189,27 @@
 
 <section class="workspace" aria-label="题卡工作区">
   <header class="header">
-    <div>
-      <p class="kicker">画板 / 结构化题卡</p>
-      <h2>自动形式化</h2>
-    </div>
-    <button class="close" type="button" aria-label="关闭形式化" onclick={() => { cancelAnalysis(); onclose() }}>×</button>
+    <h2>题卡</h2>
+    <button class="close" type="button" aria-label="关闭题卡面板" onclick={() => { cancelAnalysis(); onclose() }}>×</button>
   </header>
 
   <Tabs bind:value={tab}>
     <TabsList class="formal-tabs" aria-label="题卡视图">
-      <TabsTab value="draft">校对草稿</TabsTab>
-      <TabsTab value="saved">本机题卡 <span class="count">{saved.length}</span></TabsTab>
+      <TabsTab value="draft">编辑</TabsTab>
+      <TabsTab value="saved">已保存 <span class="count">{saved.length}</span></TabsTab>
     </TabsList>
 
     <TabsPanel value="draft" class="pane">
       {#if crop}
         <section class="source">
-          <div class="section-title"><strong>来源选区</strong><span>只处理此图</span></div>
-          <img src={crop} alt="将进行形式化的画布选区" />
+          <div class="section-title"><strong>画布选区</strong></div>
+          <img src={crop} alt="画布选区" />
         </section>
         <details class="provider">
-          <summary>视觉模型识别所选区域</summary>
-          <p class="hint">打开模型服务不会自动上传。下方按钮只发送这张选区图到你指定的服务；密钥仅保留在当前面板。</p>
+          <summary>识别图片</summary>
           <form onsubmit={runVision}>
             <label>API 地址 <input type="url" autocomplete="off" bind:value={base} required /></label>
-            <label>视觉模型 <input bind:value={model} maxlength="160" placeholder="输入支持图像的模型 ID" required /></label>
+            <label>视觉模型 ID <input bind:value={model} maxlength="160" required /></label>
             <label>API Key <input type="password" autocomplete="off" bind:value={apiKey} required /></label>
             {#if busy}
               <button type="button" onclick={() => { cancelAnalysis(); status = '已取消识别。' }}>取消识别</button>
@@ -225,20 +221,18 @@
       {/if}
 
       <details class="provider local-form">
-        <summary>从板书文字提取（本地）</summary>
-        <p class="hint">可粘贴题干；本地规则支持含两条直角边的勾股题，不识别图片中文字。</p>
-        <label>待提取题干 <textarea rows="2" bind:value={transcript} maxlength="1600" placeholder="粘贴题干…"></textarea></label>
+        <summary>从文字整理题卡</summary>
+        <label>原题文字 <textarea rows="2" bind:value={transcript} maxlength="1600" placeholder="粘贴题干…"></textarea></label>
         <div class="actions">
-          <button type="button" disabled={!transcript.trim()} onclick={() => recognizeText(transcript)}>提取文字</button>
+          <button type="button" disabled={!transcript.trim()} onclick={() => recognizeText(transcript)}>从文字提取</button>
           {#if !crop && !revision}<button type="button" onclick={tryExample}>试用示例</button>{/if}
         </div>
       </details>
 
-      {#if !crop && !draft.question}<p class="hint">先用画布的矩形选区框出板书，或展开上方示例试用。</p>{/if}
       <form class="editor" onsubmit={(event) => { event.preventDefault(); void saveCard() }} oninput={() => { dirty = true }}>
-        <div class="section-title"><strong>题卡内容</strong><span>{draft.provenance}</span></div>
-        <label>标题 <input bind:value={draft.title} maxlength="80" placeholder="例：直角三角形" /></label>
-        <label>题干 <textarea rows="3" bind:value={draft.question} maxlength="1600" placeholder="确认题干，必要时手动补充…" required></textarea></label>
+        <div class="section-title"><strong>题卡内容</strong></div>
+        <label>标题 <input bind:value={draft.title} maxlength="80" /></label>
+        <label>题干 <textarea rows="3" bind:value={draft.question} maxlength="1600" required></textarea></label>
         <label>已知条件 <textarea rows="2" bind:value={draft.givens} maxlength="1600"></textarea></label>
         <label>所求 <input bind:value={draft.target} maxlength="500" /></label>
         <details>
@@ -247,7 +241,7 @@
           <label>解析 <textarea rows="2" bind:value={draft.reasoning} maxlength="1600"></textarea></label>
         </details>
         <details open={!!draft.triangle}>
-          <summary>重绘直角三角形</summary>
+          <summary>直角三角形配图</summary>
           {#if draft.triangle}
             <div class="inline">
               <label>上顶点 <input bind:value={draft.triangle.vertical} maxlength="4" /></label>
@@ -259,15 +253,15 @@
               <label>水平边长 <input type="number" min="0.000001" max="1000000000" step="any" bind:value={draft.triangle.run} /></label>
             </div>
             {#if drawing && layout}
-              <svg class="diagram" viewBox={`0 0 ${diagramSize.width} ${diagramSize.height}`} role="img" aria-label="按题卡数据重绘的直角三角形">
+              <svg class="diagram" viewBox={`0 0 ${diagramSize.width} ${diagramSize.height}`} role="img" aria-label="直角三角形配图">
                 <polygon points={layout.points} fill="var(--formal-fill, #eff5ff)" stroke="currentColor" stroke-width="2" stroke-linejoin="round" />
                 <polyline points={layout.angle} fill="none" stroke="currentColor" stroke-width="1.2" />
                 {#each triangleLabels(drawing, layout) as item}
                   <text x={item.x} y={item.y} text-anchor={item.align} dominant-baseline={item.baseline}>{item.label}</text>
                 {/each}
               </svg>
-              {#if !layout.actualRatio || drawing.rise === null || drawing.run === null}<p class="hint">示意图，未按实际比例。</p>{/if}
-              {#if oninsert}<button type="button" class="insert" onclick={insertDiagram}>将重绘图插入画布</button>{/if}
+              {#if !layout.actualRatio || drawing.rise === null || drawing.run === null}<p class="hint">不按比例绘制</p>{/if}
+              {#if oninsert}<button type="button" class="insert" onclick={insertDiagram}>插入画布</button>{/if}
             {/if}
             <button class="quiet" type="button" onclick={() => { draft.triangle = null; dirty = true }}>移除配图</button>
           {:else}
@@ -277,15 +271,14 @@
         {#if revision && !dirty && variant(draft)}
           <button type="button" onclick={makeVariant}>生成同类题</button>
         {/if}
-        <button class="primary save" type="submit" disabled={!draft.question.trim() || busy}>{revision ? '保存修改' : '确认并保存题卡'}</button>
+        <button class="primary save" type="submit" disabled={!draft.question.trim() || busy}>{revision ? '保存修改' : '保存题卡'}</button>
       </form>
     </TabsPanel>
 
     <TabsPanel value="saved" class="pane">
-      <div class="section-title"><strong>已确认的题卡</strong><span>仅此浏览器</span></div>
       {#if saved.length === 0}
-        <p class="hint">已保存的题卡和来源选区会出现在这里。</p>
-        <button type="button" onclick={() => tab = 'draft'}>打开校对草稿</button>
+        <p class="hint">还没有保存的题卡。</p>
+        <button type="button" onclick={() => tab = 'draft'}>打开草稿</button>
         {#if !crop}<button type="button" onclick={tryExample}>试用示例</button>{/if}
       {/if}
       {#each saved as card (card.id)}
@@ -314,7 +307,6 @@
 <style>
   .workspace { --line: var(--border, #dce2eb); --muted: #56657b; --accent: var(--accent, #275ed0); color: var(--ink, #152238); background: #fff; min-width: 0; min-height: 100%; font-size: 13px; }
   .header { display: flex; justify-content: space-between; align-items: flex-start; border-bottom: 1px solid var(--line); padding: 18px 16px 15px; gap: 10px; }
-  .kicker { margin: 0 0 6px; font-size: 10px; font-weight: 650; letter-spacing: .08em; color: var(--muted); }
   h2 { font-size: 20px; line-height: 1.2; margin: 0; }
   .workspace :global(.formal-tabs) { display: flex; gap: 5px; padding: 6px 10px; border-bottom: 1px solid var(--line); }
   .workspace :global(.formal-tabs button) { color: var(--muted); background: transparent; border-color: transparent; }
@@ -334,7 +326,7 @@
   .source { border: 1px solid var(--line); border-radius: 8px; padding: 10px; background: #f7f9fc; margin-bottom: 12px; }
   .source img { display: block; max-width: 100%; width: 100%; max-height: 145px; object-fit: contain; margin: 8px auto 0; background: white; border-radius: 3px; }
   .section-title { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
-  .section-title span, .hint { color: var(--muted); font-size: 11px; }
+  .hint { color: var(--muted); font-size: 11px; }
   .hint { margin: 8px 0; line-height: 1.55; }
   details { border: 1px solid var(--line); border-radius: 6px; padding: 7px 8px; margin: 8px 0; }
   summary { cursor: pointer; color: #283f66; font-size: 12px; }

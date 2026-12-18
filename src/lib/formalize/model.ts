@@ -101,16 +101,16 @@ export function variant(draft: Draft) {
 }
 
 export function parseVisionOutput(raw: string): Draft {
-  if (raw.length > 18000) throw Error('模型输出超出长度限制。')
+  if (raw.length > 18000) throw Error('识别结果太长，请缩小选区再试。')
   const clean = raw.trim().replace(/^\x60{3}(?:json)?\s*|\s*\x60{3}$/gi, '')
   let candidate: Record<string, unknown>
   try {
     candidate = record(JSON.parse(clean))
   } catch {
-    throw Error('模型没有返回可读取的结构化结果。可重试或手动填写。')
+    throw Error('无法读取识别结果，请重试。')
   }
   const question = field(candidate.question)
-  if (!question) throw Error('模型没有识别到清晰的题干。请重新框选或手动填写。')
+  if (!question) throw Error('没有识别到题干。试试缩小选区，或手动填写。')
   return {
     title: field(candidate.title, 80), question, givens: field(candidate.givens),
     target: field(candidate.target, 500), answer: field(candidate.answer, 500),
@@ -140,10 +140,10 @@ export async function analyzeCrop(
   image: string, settings: VisionSettings, signal: AbortSignal, send = fetch,
 ): Promise<Draft> {
   if (!/^data:image\/(?:png|jpeg|webp);base64,[A-Za-z\d+/=]+$/.test(image) || image.length > 8_000_000) {
-    throw Error('这张截图太大或格式不受支持。请缩小选区。')
+    throw Error('无法发送选区，请缩小选区再试。')
   }
   const url = visionEndpoint(settings.base)
-  if (!settings.token.trim() || !settings.model.trim()) throw Error('需要填写当前服务的 API Key 和视觉模型。')
+  if (!settings.token.trim() || !settings.model.trim()) throw Error('请填写 API Key 和视觉模型 ID。')
   let response: Response
   try {
     response = await send(url, {
@@ -159,15 +159,15 @@ export async function analyzeCrop(
     })
   } catch (error) {
     if (signal.aborted) throw error
-    throw Error('无法连接视觉服务。请检查地址、网络及提供商的浏览器跨域设置。')
+    throw Error('连不上识别服务，请检查地址和网络。')
   }
-  if (!response.ok) throw Error(`视觉服务未成功响应（HTTP ${response.status}）。`)
+  if (!response.ok) throw Error(`识别失败（HTTP ${response.status}）。`)
   const text = await response.text()
-  if (text.length > 200_000) throw Error('视觉服务响应过大。')
+  if (text.length > 200_000) throw Error('识别结果太长，请缩小选区再试。')
   let body: Record<string, unknown>
-  try { body = record(JSON.parse(text)) } catch { throw Error('视觉服务没有返回 JSON。') }
+  try { body = record(JSON.parse(text)) } catch { throw Error('无法读取识别结果，请重试。') }
   const data = Array.isArray(body.choices) ? record(record(body.choices[0]).message).content : undefined
-  if (typeof data !== 'string') throw Error('视觉服务没有返回可读取的题卡。')
+  if (typeof data !== 'string') throw Error('没有收到识别结果，请重试。')
   return parseVisionOutput(data)
 }
 

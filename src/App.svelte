@@ -119,7 +119,7 @@
     if (!info.selection) {
       tool = 'select'
       suggestSelection = true
-      notify('拖动虚线选框，框住要识别的题目和图形。')
+      notify('拖动框选题目和图形。')
       return
     }
     const crop = paint?.selectionPNG()
@@ -140,7 +140,7 @@
     tool = 'select'
     suggestSelection = true
     requestAnimationFrame(fit)
-    notify('框住示例，再点击「形式化选区」。')
+    notify('框住示例，再点「选区转题卡」。')
   }
   function openImageDialog(mode: 'new'|'resize') {
     targetWidth = mode === 'new' ? 960 : info.width
@@ -243,7 +243,7 @@
         </div>
       </details>
       <Button class="plain action-library" aria-label="题卡" onclick={openCards} title="题卡"><BookOpen size={17}/><span>题卡</span></Button>
-      <Button class="primary formalize-button" onclick={startFormalize}><ScanLine size={17}/><span>形式化选区</span></Button>
+      <Button class="primary formalize-button" onclick={startFormalize}><ScanLine size={17}/><span>选区转题卡</span></Button>
     </nav>
   </header>
 
@@ -299,7 +299,7 @@
 
   <main class="editor-shell" class:with-panel={side}>
     <div class="surface" aria-label="绘图工作区">
-      {#if suggestSelection && !info.selection}<div class="selection-guide"><SquareDashed size={17}/> 框住文字和图形，即可整理成题卡。 <Button aria-label="关闭提示" class="icon" onclick={() => suggestSelection=false}><X size={15}/></Button></div>{/if}
+      {#if suggestSelection && !info.selection}<div class="selection-guide"><SquareDashed size={17}/> 拖动框选文字和图形。 <Button aria-label="关闭提示" class="icon" onclick={() => suggestSelection=false}><X size={15}/></Button></div>{/if}
       <div class="canvas-holder">
         <PaintCanvas bind:this={paint} {tool} {foreground} {background} {size} {filled} {zoom} onchange={modified} onpick={setColor} requestText={askText} />
       </div>
@@ -339,7 +339,7 @@
       <DialogTitle class="dialog-title">{dialog === 'text' ? '添加文字' : dialog === 'new' ? '新建画布' : '调整图像大小'}</DialogTitle>
       <DialogClose class="icon" aria-label="关闭"><X size={18}/></DialogClose>
     </header>
-    <DialogDescription class="dialog-description">{dialog === 'text' ? '文字会画入图像，并在原位置保留一份可用于题卡的文本。' : dialog === 'new' && dirty ? '新建会替换未导出的画布。' : '图像大小以像素为单位。'}</DialogDescription>
+    <DialogDescription class="dialog-description">{dialog === 'text' ? '文字会放在刚才点击的位置。' : dialog === 'new' && dirty ? '新建会替换未导出的画布。' : '单位：像素。'}</DialogDescription>
     <form class="dialog-form" onsubmit={applyDialog}>
       {#if dialog === 'text'}
         <textarea aria-label="要绘制的文字" rows="4" maxlength="2000" placeholder="在这里输入文字…" bind:value={enteredText}></textarea>
