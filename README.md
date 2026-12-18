@@ -22,6 +22,8 @@ npm run dev
 3. 框选画布，点「选区识别」，确认服务商后发送。只会发送当前选区的截图和区域内已有的文字及坐标。
 4. 结果可以是普通文字、结构图或题卡。结构图可修改节点文字、复制节点和连线的 JSON，不会根据图形凭空编题。
 
+百炼选北京按量付费的 `https://dashscope.aliyuncs.com/compatible-mode/v1` 和匹配的 API Key。Vercel 部署经 WebPaint 同源连接；本地测试该连接使用 `vercel dev`。Token Plan 和 Coding Plan 的 Key 不能用于此连接，应用不会自动切换套餐或转发这些 Key。
+
 API Key 默认仅保存在当前浏览器标签页的会话中。「在此设备记住 API Key」会将它保存在浏览器本地。
 
 ## 做题卡

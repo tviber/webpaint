@@ -1,3 +1,5 @@
+import { assertSupportedCompatibleProvider, compatibleRequest, relayPath, DASHSCOPE_BODY_LIMIT } from '../providers/transport.ts'
+
 import { cleanScene, evidenceText, type CropEvidence, type Scene } from './scene.ts'
 
 /** Semantic source → reviewable card. No model-generated markup is ever rendered. */
@@ -164,10 +166,14 @@ export async function analyzeCrop(
   if (!/^data:image\/(?:png|jpeg|webp);base64,[A-Za-z\d+/=]+$/.test(image) || image.length > 8_000_000) {
     throw Error('无法发送选区，请缩小选区再试。')
   }
-  const url = visionEndpoint(settings.base)
+  assertSupportedCompatibleProvider(settings.base,settings.token)
+  const upstream = visionEndpoint(settings.base)
+  const relay = relayPath(upstream,'chat/completions')
+  const url = compatibleRequest(upstream,'chat/completions')
   if (!settings.model.trim()) throw Error('请设置默认视觉模型。')
   const metadata=evidenceText(evidence)
   const token=settings.token.trim()
+  if(relay&&!token)throw Error('请填写百炼北京按量付费 API Key。')
   const headers:Record<string,string>={'Content-Type':'application/json'}
   if(token)headers.Authorization='Bearer '+token
   const messages=[
@@ -178,10 +184,13 @@ export async function analyzeCrop(
     ]},
   ]
   async function request(tokenLimit:'max_tokens'|'max_completion_tokens'){
+    const body=JSON.stringify({model:settings.model.trim(),[tokenLimit]:4500,messages})
+    if(relay&&new TextEncoder().encode(body).byteLength>DASHSCOPE_BODY_LIMIT)
+      throw Error('选区图片太大，请缩小选区再识别。')
     try {
       return await send(url,{
         method:'POST',credentials:'omit',redirect:'error',referrerPolicy:'no-referrer',signal,headers,
-        body:JSON.stringify({model:settings.model.trim(),[tokenLimit]:4500,messages}),
+        body,
       })
     }catch(error){
       if(signal.aborted)throw error
@@ -203,6 +212,8 @@ export async function analyzeCrop(
     void response.body?.cancel().catch(()=>{})
     throw Error(`识别失败（HTTP ${response.status}）。`)
   }
+  if(relay && !/^application\/json(?:\s*;|$)/i.test(response.headers.get('content-type')??''))
+    throw Error('此部署未启用百炼连接，请用 Vercel 部署或 vercel dev。')
   const text=await boundedText(response,200_000)
   let body: Record<string, unknown>
   try { body = record(JSON.parse(text)) } catch { throw Error('无法读取识别结果，请重试。') }

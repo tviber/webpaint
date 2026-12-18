@@ -674,3 +674,88 @@ test('saved card images never inherit notes from a different selection and recog
   await page.getByRole('button',{name:'填入题卡',exact:true}).click()
   await expect(page.getByLabel('题干',{exact:true})).toHaveValue('模型的新题干。')
 })
+
+test('model settings separate creation from choosing an existing provider, with borderless toolbar focus',async({page})=>{
+  await page.setViewportSize({width:390,height:844})
+  await page.goto('/')
+  const trigger=page.getByRole('button',{name:'打开模型设置'})
+  await expect(page.locator('.app')).toHaveAttribute('aria-busy','false')
+  await page.keyboard.press('Tab')
+  await trigger.focus()
+  expect(await trigger.evaluate(node=>({
+    border:getComputedStyle(node).borderTopWidth,outline:getComputedStyle(node).outlineWidth,
+    indicator:getComputedStyle(node,'::after').content,
+  }))).toEqual({border:'0px',outline:'0px',indicator:'""'})
+  await trigger.click()
+  const dialog=page.getByRole('dialog',{name:'模型设置'})
+  await expect(dialog.getByRole('heading',{name:'添加服务商'})).toBeVisible()
+  const picker=dialog.getByRole('combobox',{name:'服务商',exact:true})
+  await expect(picker).toHaveCount(0)
+  if(process.env.WEBPAINT_SHOTS)await dialog.screenshot({path:process.env.WEBPAINT_SHOTS+'/providers-empty.png'})
+  const providerName=dialog.getByLabel('服务商名称',{exact:true})
+  const api=dialog.getByLabel('API 地址',{exact:true})
+  await providerName.fill('OpenAI')
+  await api.fill('https://api.openai.com/v1')
+  await dialog.getByRole('button',{name:'保存服务商'}).click()
+  await expect(picker).toHaveCount(0)
+  const add=dialog.getByRole('button',{name:'添加服务商',exact:true})
+  await add.click()
+  await expect(providerName).toBeFocused()
+  await expect(providerName).toHaveValue('')
+  await dialog.getByRole('button',{name:'取消添加'}).click()
+  await expect(providerName).toHaveValue('OpenAI')
+  await expect(add).toBeFocused()
+  await add.click()
+  await providerName.fill('百炼')
+  await api.fill('https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1')
+  await expect(dialog.getByRole('button',{name:'保存服务商'})).toBeDisabled()
+  await dialog.getByRole('button',{name:'填写按量地址'}).click()
+  await expect(api).toHaveValue('https://dashscope.aliyuncs.com/compatible-mode/v1')
+  await expect(dialog.getByLabel('API Key',{exact:true})).toHaveValue('')
+  await dialog.getByRole('button',{name:'保存服务商'}).click()
+  await expect(picker.getByRole('option')).toHaveText(['OpenAI','百炼按量'])
+  await picker.selectOption({label:'OpenAI'})
+  await expect(api).toHaveValue('https://api.openai.com/v1')
+  if(process.env.WEBPAINT_SHOTS)await dialog.screenshot({path:process.env.WEBPAINT_SHOTS+'/providers-filled.png'})
+  await dialog.getByRole('button',{name:'关闭模型设置'}).click()
+  expect(await trigger.evaluate(node=>({
+    border:getComputedStyle(node).borderTopWidth,outline:getComputedStyle(node).outlineWidth,shadow:getComputedStyle(node).boxShadow,
+  }))).toEqual({border:'0px',outline:'0px',shadow:'none'})
+})
+
+test('DashScope PAYG models and recognition use only same-origin routes',async({page})=>{
+  await page.addInitScript(()=>{
+    localStorage.setItem('webpaint:providers:1',JSON.stringify({
+      providers:[{id:'payg',name:'百炼按量',base:'https://dashscope.aliyuncs.com/compatible-mode/v1',
+        token:'sk-payg-fixture',remember:true,models:[{id:'qwen-vl-fixture',enabled:true,vision:true}]}],
+      defaultModel:{providerId:'payg',modelId:'qwen-vl-fixture'},
+    }))
+  })
+  let external=0,models=0,recognition=0
+  await page.route(/^https:\/\/(?:dashscope\.aliyuncs\.com|token-plan\.cn-beijing\.maas\.aliyuncs\.com)\//,async route=>{
+    external++
+    await route.abort()
+  })
+  await page.route('**/api/dashscope/models',async route=>{
+    expect(route.request().method()).toBe('GET')
+    expect(route.request().headers().authorization).toBe('Bearer sk-payg-fixture')
+    models++
+    await route.fulfill({json:{data:[{id:'qwen-vl-fixture',input_modalities:['text','image']}]}})
+  })
+  await page.route('**/api/dashscope/chat/completions',async route=>{
+    expect(route.request().method()).toBe('POST')
+    expect(route.request().headers().authorization).toBe('Bearer sk-payg-fixture')
+    expect(route.request().postDataJSON().model).toBe('qwen-vl-fixture')
+    recognition++
+    await route.fulfill({json:{choices:[{message:{content:'{"transcription":"百炼测试"}'}}]}})
+  })
+  await page.goto('/')
+  await page.getByRole('button',{name:'打开模型设置'}).click()
+  await page.getByRole('button',{name:'获取模型'}).click()
+  await expect(page.getByText('已获取 1 个模型。',{exact:true})).toBeVisible()
+  await page.getByRole('button',{name:'关闭模型设置'}).click()
+  await useExample(page)
+  await page.getByRole('button',{name:/发送到 dashscope.aliyuncs.com 并识别/}).click()
+  await expect(page.getByText('百炼测试',{exact:true})).toBeVisible()
+  expect({external,models,recognition}).toEqual({external:0,models:1,recognition:1})
+})

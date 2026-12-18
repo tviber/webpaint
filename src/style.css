@@ -1,4 +1,4 @@
-:root{font-family:Inter,"PingFang SC","Microsoft YaHei",system-ui,sans-serif;color:#182334;background:#f4f6fa;color-scheme:light;line-height:1.45;--ink:#182334;--muted:#636f82;--paper:#fff;--line:#dce2eb;--blue:#3158da;--tint:#eaf0ff;--hover:#f1f4fa;--focus:#376fb3;--focus-halo:#1769d21c;font-synthesis:none}
+:root{font-family:Inter,"PingFang SC","Microsoft YaHei",system-ui,sans-serif;color:#182334;background:#f4f6fa;color-scheme:light;line-height:1.45;--ink:#182334;--muted:#636f82;--paper:#fff;--line:#dce2eb;--blue:#3158da;--tint:#eaf0ff;--hover:#f1f4fa;--focus:#376fb3;--focus-halo:#1769d21c;--field-height:32px;--field-height-compact:31px;--field-radius:5px;font-synthesis:none}
 *{box-sizing:border-box}
 body{margin:0;min-width:320px}
 button,input,textarea,select{font:inherit;color:inherit}
@@ -99,3 +99,8 @@ img,svg{display:block}
 }
 
 .provider-dialog{width:min(560px,calc(100% - 24px));max-height:calc(100dvh - 32px);overflow:auto}
+.icon-action{width:34px;padding:0;border:0;position:relative}
+.icon-action:focus{outline:0 solid transparent;box-shadow:none}
+.icon-action:focus-visible{background:var(--tint);color:var(--blue)}
+.icon-action:focus-visible::after{content:"";position:absolute;bottom:3px;left:50%;width:8px;height:2px;border-radius:1px;background:currentColor;transform:translateX(-50%)}
+@media(forced-colors:active){.icon-action:focus-visible{color:Highlight}.icon-action:focus-visible::after{background:Highlight;forced-color-adjust:none}}

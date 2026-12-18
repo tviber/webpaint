@@ -1,7 +1,7 @@
 <script lang="ts" generics="Value extends string | number">
   import { ChevronDown } from '@lucide/svelte'
 
-  let { label, options, value = $bindable(), name, id, disabled = false, compact = false }: {
+  let { label, options, value = $bindable(), name, id, disabled = false, compact = false, stretch = false }: {
     label: string
     options: readonly { value: Value; label: string; disabled?: boolean }[]
     value: Value
@@ -9,10 +9,11 @@
     id?: string
     disabled?: boolean
     compact?: boolean
+    stretch?: boolean
   } = $props()
 </script>
 
-<span class="field-select" class:compact>
+<span class="field-select" class:compact class:stretch>
   <select aria-label={label} title={label} {name} {id} {disabled} bind:value>
     {#each options as option (option.value)}
       <option value={option.value} disabled={option.disabled}>{option.label}</option>
@@ -23,16 +24,17 @@
 
 <style>
   .field-select {
-    --control-height:36px;
+    --control-height:var(--field-height,32px);
     position:relative; display:inline-grid;
     min-inline-size:0; max-inline-size:100%;
   }
-  .compact { --control-height:31px; }
+  .compact { --control-height:var(--field-height-compact,31px); }
+  .stretch, .stretch select { inline-size:100%; }
   select {
     appearance:none;
     min-inline-size:0; min-block-size:var(--control-height);
     padding:3px 26px 3px 8px;
-    border:1px solid var(--line); border-radius:6px;
+    border:1px solid var(--line); border-radius:var(--field-radius,5px);
     background:var(--paper); color:var(--ink); cursor:pointer;
     font-size:13px; font-variant-numeric:tabular-nums;
     white-space:nowrap; text-overflow:ellipsis;

@@ -297,7 +297,7 @@
         </div>
       </details>
       <Button class="plain action-library" aria-label="题卡" onclick={openCards} title="题卡"><BookOpen size={17}/><span>题卡</span></Button>
-      <Button class="plain" aria-label="打开模型设置" title="模型设置" onclick={() => providerDialog=true}><Settings2 size={17}/></Button>
+      <Button class="plain icon-action" aria-label="打开模型设置" title="模型设置" onclick={() => providerDialog=true}><Settings2 size={17}/></Button>
       <Button class="primary formalize-button" onclick={startFormalize}><ScanLine size={17}/><span>选区识别</span></Button>
     </nav>
   </header>
@@ -406,7 +406,7 @@
   <DialogContent class="dialog-card provider-dialog">
     <header class="dialog-head">
       <DialogTitle class="dialog-title">模型设置</DialogTitle>
-      <DialogClose class="icon" aria-label="关闭模型设置"><X size={18}/></DialogClose>
+      <DialogClose class="plain icon-action" aria-label="关闭模型设置"><X size={18}/></DialogClose>
     </header>
     <ProviderSettings settings={providerSettings} onchange={saveProviders}/>
   </DialogContent>

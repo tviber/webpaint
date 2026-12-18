@@ -1,3 +1,5 @@
+import { assertSupportedCompatibleProvider, compatibleRequest, relayPath } from './transport.ts'
+
 export type ProviderModel = {id: string; enabled: boolean; vision: boolean; manual?: boolean; visionOverride?: boolean}
 export type Provider = {id: string; name: string; base: string; token: string; remember: boolean; models: ProviderModel[]}
 export type ProviderState = {providers: Provider[]; defaultModel: {providerId: string; modelId: string} | null}
@@ -26,6 +28,7 @@ export function defaultVision(settings:ProviderState):VisionTarget|null {
   const model=provider?.models.find(m=>m.id===picked.modelId && m.vision && m.enabled)
   if(!provider||!model)return null
   try {
+    assertSupportedCompatibleProvider(provider.base,provider.token)
     return {base:providerBase(provider.base),model:model.id,token:provider.token,providerName:provider.name}
   }catch{return null}
 }
@@ -108,11 +111,18 @@ export function isVisionModel(entry:Record<string,unknown>,id:string):boolean {
     && !/(?:audio|transcrib|realtime|tts|image-generation|embedding)/.test(name)
 }
 export async function fetchModels(base:string,token:string,signal:AbortSignal,send=fetch):Promise<ProviderModel[]> {
-  const response=await send(providerBase(base)+'/models',{
+  assertSupportedCompatibleProvider(base,token)
+  const upstream=new URL(providerBase(base)+'/models')
+  const relay=relayPath(upstream,'models')
+  if(relay&&!token.trim())throw Error('请填写百炼北京按量付费 API Key。')
+  const response=await send(relay?compatibleRequest(upstream,'models'):upstream.href,{
     headers:token?{Authorization:'Bearer '+token}:{}, credentials:'omit', redirect:'error', signal,
     referrerPolicy:'no-referrer',
   })
+  if(response.status===404||response.status===405)throw Error('此地址没有返回模型列表。请检查 API 地址，或手动添加模型 ID。')
   if(!response.ok)throw Error('无法获取模型列表（HTTP '+response.status+'）。')
+  if(relay && !/^application\/json(?:\s*;|$)/i.test(response.headers.get('content-type')??''))
+    throw Error('此部署未启用百炼连接，请用 Vercel 部署或 vercel dev。')
   const {data}=object(await response.json())
   if(!Array.isArray(data))throw Error('模型列表格式不正确。')
   const models:ProviderModel[]=[], found=new Set<string>()
