@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { example, localDraft, triangleLayout, mergeRecognizedInputs, recognizedInputs, emptyDraft, parseVisionOutput, analyzeCrop, variant, visionEndpoint } from './model.ts'
+import { example, localDraft, triangleLayout, readCards, parseVisionOutput, analyzeCrop, variant, visionEndpoint } from './model.ts'
 
 test('the reference example deterministically reconstructs the 6–8–10 triangle', () => {
   const result = localDraft(example)
@@ -30,11 +30,15 @@ test('unknown, contradictory or unitful input stays a manual draft', () => {
   }
 })
 
-test('semantic parser rejects empty output, never accepts model-generated SVG as a diagram', () => {
-  assert.throws(() => parseVisionOutput('{"title":"bad","question":""}'), /没有识别/)
+test('recognition accepts only bounded dynamic fields, not preset top-level fields or diagram markup', () => {
+  assert.throws(() => parseVisionOutput(JSON.stringify({title:'only',question:'ignored'})), /没有识别/)
   assert.throws(() => parseVisionOutput('not a JSON object'), /无法读取/)
-  assert.equal(parseVisionOutput('```json\n{"question":"test", "triangle":{"corner":"<svg>", "vertical":"B", "horizontal":"C"}}\n```').triangle, null)
-  assert.equal(parseVisionOutput('{"question":"test", "triangle":{"corner":"A", "vertical":"B", "horizontal":"C", "run":0}}').triangle!.run, null)
+  const fields=[{label:' 负责人 ',value:' 小周 '},{label:' ',value:'x'},{label:'empty',value:''},
+    {label:'nested',value:{x:'y'}},{label:'负责人',value:'小刘'},{label:'记录',value:'a'.repeat(4000)}]
+  const result=parseVisionOutput(JSON.stringify({title:'交接',fields,diagram:'<svg/>',triangle:{corner:'A'}}))
+  assert.deepEqual(result.fields, [{label:'负责人',value:'小周'},{label:'负责人',value:'小刘'},{label:'记录',value:'a'.repeat(3200)}])
+  assert.equal(result.diagram,null)
+  assert.deepEqual(Object.keys(result),['title','fields','transcription','diagram'])
 })
 
 test('explicit vision request sends the crop only, excludes credentials and rejects redirects', async () => {
@@ -49,9 +53,13 @@ test('explicit vision request sends the crop only, excludes credentials and reje
     const request = JSON.parse(String(options?.body))
     assert.deepEqual(request.messages[1].content, [{ type: 'image_url', image_url: { url: image } }])
     assert.equal(request.model, 'vision-test')
-    return Response.json({ choices: [{ message: { content: '{"question":"图中已经给出的题干。"}' } }] })
+    assert.equal(request.messages.length,2)
+    assert.equal(request.messages[0].role,'system')
+    assert.match(request.messages[0].content,/fields/)
+    assert.doesNotMatch(request.messages[0].content,/线段树|数学|三角形|题干|所求|(?:^|[^a-z])(?:question|givens|answer|triangle)(?:[^a-z]|$)|例如|示例/i)
+    return Response.json({ choices: [{ message: { content: '{"fields":[{"label":"提醒","value":"明天交接。"}]}' } }] })
   }
-  assert.equal((await analyzeCrop(image, { base: 'https://vision.example/v1/', token: 'test', model: 'vision-test' }, signal, mock)).provenance, '视觉模型')
+  assert.equal((await analyzeCrop(image, { base: 'https://vision.example/v1/', token: 'test', model: 'vision-test' }, signal, mock)).fields[0].value, '明天交接。')
   assert.equal(String(visionEndpoint('https://vision.example')), 'https://vision.example/v1/chat/completions')
   assert.throws(() => visionEndpoint('http://vision.example/v1'), /HTTPS/)
   assert.throws(() => visionEndpoint('https://someone:password@vision.example/v1'), /账号密码/)
@@ -72,8 +80,7 @@ test('a diagram stays a diagram; validates nodes and preserves drawn connections
       {from:'a',to:'b',arrow:true},{from:'b',to:'out',arrow:true},
     ],
   }}))
-  assert.equal(result.question,'')
-  assert.equal(result.answer,'')
+  assert.deepEqual(result.fields,[])
   assert.deepEqual(result.diagram?.nodes.map(n=>n.id),['a','b'])
   assert.deepEqual(result.diagram?.edges.map(e=>[e.from,e.to,e.label]),[['a','b',''],['b','a','重试']])
 })
@@ -91,7 +98,7 @@ test('empty API key is optional and canvas evidence contains only in-crop text a
       return Response.json({choices:[{message:{content:'{"transcription":"[1,4]"}'}}]})
     },{width:60,height:80,notes:[note,{text:'不能发送',rect:{x:50,y:20,width:20,height:15}}]})
   assert.equal(response.transcription,'[1,4]')
-  assert.equal(response.question,'')
+  assert.deepEqual(response.fields,[])
 })
 
 test('retries with max_completion_tokens only on an explicit unsupported-parameter response',async()=>{
@@ -109,33 +116,13 @@ test('retries with max_completion_tokens only on an explicit unsupported-paramet
 })
 
 
-test('recognition fills all available inputs but never attaches answers to a conflicting manual question',()=>{
-  const incoming=parseVisionOutput(JSON.stringify({title:'练习',question:'求 x',givens:'x+2=4',target:'x',answer:'2',reasoning:'两边减去 2'}))
-  const initial=mergeRecognizedInputs(emptyDraft(),recognizedInputs(incoming),new Set(),new Set())
-  assert.deepEqual(initial.changed,['title','question','givens','target','answer','reasoning'])
-  assert.equal(initial.draft.answer,'2')
-  const manuallyCleared={...initial.draft,answer:''}
-  const preserved=mergeRecognizedInputs(manuallyCleared,recognizedInputs(incoming),new Set(['answer']),initial.auto)
-  assert.equal(preserved.draft.answer,'')
-  const conflicting=mergeRecognizedInputs(emptyDraft('一个不相关的问题'),recognizedInputs(incoming),new Set(),new Set())
-  assert.equal(conflicting.draft.question,'一个不相关的问题')
-  assert.equal(conflicting.draft.answer,'')
-  assert.equal(conflicting.draft.givens,'')
-  const explicit=mergeRecognizedInputs({...conflicting.draft,answer:'原答案'},recognizedInputs({...incoming,answer:''}),new Set(),new Set(),true)
-  assert.equal(explicit.draft.question,'求 x')
-  assert.equal(explicit.draft.answer,'')
-})
-
-test('a diagram fills its title and observed relationships, but not missing exercise fields',()=>{
-  const bounds={x:10,y:20,width:100,height:60}
-  const report=parseVisionOutput(JSON.stringify({title:'流程图',answer:'不应出现在纯图里',diagram:{
-    nodes:[{id:'first',label:'开始',shape:'box',bounds},{id:'last',label:'结束',shape:'box',bounds:{...bounds,y:240}}],
-    edges:[{from:'first',to:'last',arrow:true}],
-  }}))
-  const prefill=recognizedInputs(report)
-  assert.equal(prefill.title,'流程图')
-  assert.match(prefill.givens,/开始/)
-  assert.match(prefill.givens,/结束/)
-  assert.equal(prefill.question,'')
-  assert.equal(prefill.answer,'')
+test('old cards migrate nonempty fields while keeping the source, diagram and local triangle',()=>{
+  const base={id:'saved',image:'original',createdAt:10,revisedAt:20,parentId:'parent',transcription:'原文'}
+  const triangle={corner:'C',vertical:'A',horizontal:'B',rise:6,run:8}
+  const draft={title:'存档',question:'原题',givens:'',target:'条件',answer:'',reasoning:'过程',triangle}
+  const [migrated]=readCards([{...base,draft}])
+  assert.deepEqual(migrated,{...base,draft:{title:'存档',triangle,fields:[
+    {label:'题干',value:'原题'},{label:'所求',value:'条件'},{label:'解析',value:'过程'},
+  ]}})
+  assert.deepEqual(readCards([migrated])[0],migrated)
 })

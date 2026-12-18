@@ -47,8 +47,8 @@ test('a cut, paste, move, undo and reload retain exact text without stale notes'
   await expect(page.locator('.app')).toHaveAttribute('aria-busy','false')
   await page.keyboard.press('Control+a')
   await page.getByRole('button',{name:'选区识别'}).click()
-  await page.getByText('从文字整理题卡',{exact:true}).click()
-  await expect(page.getByLabel('原题文字',{exact:true})).toHaveValue('Known [1,4]')
+  await page.getByText('添加文字',{exact:true}).click()
+  await expect(page.getByLabel('原文',{exact:true})).toHaveValue('Known [1,4]')
 })
 
 test('native clipboard carries same-item text, while a plain external PNG does not inherit any',async({page,context})=>{

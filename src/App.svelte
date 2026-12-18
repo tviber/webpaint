@@ -154,7 +154,7 @@
     if (!info.selection) {
       tool = 'select'
       suggestSelection = true
-      notify('拖动框选题目和图形。')
+      notify('拖动框选要识别的内容。')
       return
     }
     const crop = paint?.selectionPNG()
@@ -178,7 +178,7 @@
     tool = 'select'
     suggestSelection = true
     requestAnimationFrame(fit)
-    notify('框住示例，再点「选区转题卡」。')
+    notify('框住示例，再点「选区识别」。')
   }
   function openImageDialog(mode: 'new'|'resize') {
     targetWidth = mode === 'new' ? 960 : info.width
@@ -272,7 +272,7 @@
       <span class="doc-divider"></span>
       <span class="file-name" title={fileLabel}>{fileLabel}{#if dirty}<i aria-label="未导出"></i>{/if}</span>
     </div>
-    <nav class="top-actions" aria-label="文档与题卡">
+    <nav class="top-actions" aria-label="文档与卡片">
       <details class="menu">
         <summary>文件 <ChevronDown size={14}/></summary>
         <div class="menu-body" onclick={dismissMenu} role="presentation">
@@ -297,7 +297,7 @@
           <Button onclick={() => paint?.flip('vertical')}><FlipVertical2 size={16}/> 垂直翻转</Button>
         </div>
       </details>
-      <Button class="plain action-library" aria-label="题卡" onclick={openCards} title="题卡"><BookOpen size={17}/><span>题卡</span></Button>
+      <Button class="plain action-library" aria-label="卡片" onclick={openCards} title="卡片"><BookOpen size={17}/><span>卡片</span></Button>
       <Button class="plain icon-action" aria-label="打开模型设置" title="模型设置" onclick={() => providerDialog=true}><Settings2 size={17}/></Button>
       <Button class="primary formalize-button" onclick={startFormalize}><ScanLine size={17}/><span>选区识别</span></Button>
     </nav>
@@ -359,7 +359,7 @@
       </div>
     </div>
     {#if side}
-      <aside class="panel" aria-label="题卡工作区">
+      <aside class="panel" aria-label="卡片工作区">
         {#key panelVersion}
           <Formalize image={source} {sourceText} evidence={sourceEvidence} provider={vision} onsettings={() => providerDialog=true} onclose={() => side=false} oninsert={insertDiagram} />
         {/key}

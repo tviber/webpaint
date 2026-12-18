@@ -9,12 +9,16 @@ async function drag(page: Page, start: [number, number], end: [number, number]) 
   await page.mouse.move(box.x+box.width*end[0],box.y+box.height*end[1],{ steps:10 })
   await page.mouse.up()
 }
-async function useExample(page: Page) {
+async function useExample(page: Page, offline = false) {
   await page.getByRole('button',{name:'载入示例'}).click()
   await page.getByText('勾股定理示例',{exact:true}).waitFor()
   await drag(page,[.073,.10],[.88,.87])
   await page.getByRole('button',{name:'选区识别'}).click()
   await expect(page.getByAltText('画布选区')).toBeVisible()
+  if(offline){
+    await page.getByRole('tab',{name:/已保存/}).click()
+    await page.getByRole('button',{name:'试用示例'}).click()
+  }
 }
 
 test('brush commits pixel changes, undo restores, redo and download', async ({page}) => {
@@ -40,12 +44,11 @@ test('brush commits pixel changes, undo restores, redo and download', async ({pa
 
 test('typed example is locally formalized, redraws and persists its card', async ({page}) => {
   await page.goto('/')
-  await useExample(page)
+  await useExample(page,true)
   await expect(page.getByRole('img',{name:'直角三角形配图'})).toBeVisible()
-  await page.getByText('答案与解析',{exact:true}).click()
   await expect(page.getByLabel('答案',{exact:true})).toHaveValue('AB = 10')
-  await page.getByRole('button',{name:'保存题卡'}).click()
-  await expect(page.getByRole('status').filter({hasText:'题卡已保存'})).toBeVisible()
+  await page.getByRole('button',{name:'保存卡片'}).click()
+  await expect(page.getByRole('status').filter({hasText:'卡片已保存'})).toBeVisible()
   const art = page.getByLabel('画布内容',{exact:true})
   const left = () => art.evaluate((canvas:HTMLCanvasElement) => canvas.getContext('2d')!.getImageData(0,0,960,600).data.reduce((sum,byte,i)=>(sum+byte*(i%13+1))%2147483647,0))
   const before = await left()
@@ -58,7 +61,7 @@ test('typed example is locally formalized, redraws and persists its card', async
   expect(await art.evaluate((canvas:HTMLCanvasElement)=>canvas.width)).toBe(1260)
   expect(await left()).toBe(before)
   await page.reload()
-  await page.getByRole('button',{name:'题卡',exact:true}).click()
+  await page.getByRole('button',{name:'卡片',exact:true}).click()
   await expect(page.getByText('直角三角形',{exact:true})).toBeVisible()
 })
 
@@ -122,11 +125,11 @@ test('saved vision provider receives just the selected image and its known local
   await page.keyboard.press('s')
   await drag(page,[100/960,100/600],[300/960,270/600])
   await page.getByRole('button',{name:'选区识别'}).click()
-  await expect(page.getByLabel('题干',{exact:true})).toHaveValue('')
+  await expect(page.getByLabel('题干',{exact:true})).toHaveCount(0)
   expect(posts).toBe(0)
   await page.getByRole('button',{name:/发送到 vision.example 并识别/}).click()
   await expect(page.getByText('7 节点 · 6 连线',{exact:true})).toBeVisible()
-  await expect(page.getByLabel('题干',{exact:true})).toHaveValue('')
+  await expect(page.getByLabel('题干',{exact:true})).toHaveCount(0)
   await page.getByText('编辑节点文字',{exact:true}).click()
   await page.getByLabel('节点 1',{exact:true}).fill('总区间')
   await expect(page.getByRole('img',{name:'识别结构预览'}).getByText('总区间',{exact:true})).toBeVisible()
@@ -140,8 +143,8 @@ test('phone layout keeps editing and formalization controls reachable', async ({
   await expect(page.getByRole('button',{name:'载入示例'})).toBeVisible()
   await expect(page.getByLabel('画布内容',{exact:true})).toBeVisible()
   expect(await page.evaluate(()=>document.documentElement.scrollWidth)).toBe(390)
-  await page.getByRole('button',{name:'题卡',exact:true}).click()
-  await expect(page.getByRole('heading',{name:'题卡'})).toBeVisible()
+  await page.getByRole('button',{name:'卡片',exact:true}).click()
+  await expect(page.getByRole('heading',{name:'卡片'})).toBeVisible()
   if (process.env.WEBPAINT_SHOTS) await page.screenshot({path:process.env.WEBPAINT_SHOTS + '/webpaint-phone.png'})
 })
 
@@ -219,7 +222,7 @@ test('native clipboard uses its latest image and leaves text inputs alone', asyn
 
 test('fields use a single edge and keyboard focus stays visible', async ({page}) => {
   await page.goto('/')
-  await useExample(page)
+  await useExample(page,true)
   const title = page.getByLabel('标题',{exact:true})
   const question = page.getByLabel('题干',{exact:true})
   const givens = page.getByLabel('已知条件',{exact:true})
@@ -236,6 +239,8 @@ test('fields use a single edge and keyboard focus stays visible', async ({page})
   await page.keyboard.press('Tab')
   await expect(question).toBeFocused()
   await page.keyboard.press('Tab')
+  await expect(page.getByLabel('编辑字段 1')).toBeFocused()
+  await page.keyboard.press('Tab')
   await expect(givens).toBeFocused()
   expect(await givens.evaluate(focusStyle)).toMatchObject({
     border:'rgb(55, 111, 179)', outline:'rgba(0, 0, 0, 0)', offset:'0px'
@@ -250,7 +255,7 @@ test('fields use a single edge and keyboard focus stays visible', async ({page})
   expect((await givens.evaluate(focusStyle)).outline).not.toBe('rgba(0, 0, 0, 0)')
   await page.emulateMedia({forcedColors:'none'})
 
-  const close = page.getByRole('button',{name:'关闭题卡'})
+  const close = page.getByRole('button',{name:'关闭卡片'})
   await close.focus()
   expect(await close.evaluate(focusStyle)).toMatchObject({
     outline:'rgb(55, 111, 179)', offset:'2px', width:'1px'
@@ -662,17 +667,17 @@ test('saved card images never inherit notes from a different selection and recog
     const headers={'access-control-allow-origin':'*','access-control-allow-headers':'content-type'}
     if(route.request().method()==='OPTIONS')return route.fulfill({status:204,headers})
     expect(route.request().postDataJSON().messages[1].content).toEqual([{type:'image_url',image_url:{url:savedImage}}])
-    await route.fulfill({headers,json:{choices:[{message:{content:'{"question":"模型的新题干。"}'}}]}})
+    await route.fulfill({headers,json:{choices:[{message:{content:'{"fields":[{"label":"原文摘要","value":"模型的新摘要。"}]}'}}]}})
   })
   await page.goto('/')
   await useExample(page)
   await page.getByRole('tab',{name:/已保存/}).click()
   await page.getByRole('button',{name:/^题库旧图/}).click()
   await page.getByRole('button',{name:/发送到 vision.example 并识别/}).click()
-  await expect(page.getByText('模型的新题干。',{exact:true})).toBeVisible()
+  await expect(page.getByText('模型的新摘要。',{exact:true})).toBeVisible()
   await expect(page.getByLabel('题干',{exact:true})).toHaveValue('旧题干不能被自动覆盖')
-  await page.getByRole('button',{name:'填入题卡',exact:true}).click()
-  await expect(page.getByLabel('题干',{exact:true})).toHaveValue('模型的新题干。')
+  await page.getByRole('button',{name:'应用识别结果',exact:true}).click()
+  await expect(page.getByLabel('原文摘要',{exact:true})).toHaveValue('模型的新摘要。')
 })
 
 test('provider list searches and edits saved connections on mobile, with borderless toolbar focus',async({page})=>{

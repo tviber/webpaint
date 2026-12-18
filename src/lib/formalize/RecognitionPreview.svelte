@@ -3,7 +3,7 @@
   import { sceneSegment } from './scene'
   import type { Recognition } from './model'
 
-  let { report, onlabel, onapply }: {report:Recognition;onlabel:(id:string,label:string)=>void;onapply:()=>void} = $props()
+  let { report, applied, generated, busy, onlabel, onapply }: {report:Recognition;applied:boolean;generated:boolean;busy:boolean;onlabel:(id:string,label:string)=>void;onapply:()=>void} = $props()
   let message=$state('')
   const nodeMap=$derived(new Map(report.diagram?.nodes.map(n=>[n.id,n])))
   const links=$derived((report.diagram?.edges??[]).flatMap(edge=>{
@@ -61,9 +61,11 @@
     </div>
     {#if message}<small role="status">{message}</small>{/if}
   {/if}
-  {#if report.question}
-    <div><strong>题干</strong><pre>{report.question}</pre></div>
-    <Button type="button" onclick={onapply}>填入题卡</Button>
+  {#if !applied}
+    {#each report.fields as row}
+      <div><strong>{row.label}</strong><pre>{row.value}</pre></div>
+    {/each}
+    <Button type="button" disabled={busy} onclick={onapply}>{generated?'用练习新建卡片':'应用识别结果'}</Button>
   {/if}
   {#if report.transcription}
     <details open={!report.diagram}>
