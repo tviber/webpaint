@@ -209,3 +209,101 @@ test('the deployed Node handler accepts an HTTP request and returns a guarded JS
     await new Promise<void>(resolve=>server.close(()=>resolve()))
   }
 })
+
+const streamingRequest=(value:unknown={...payload,stream:true})=>request('chat/completions',{
+  method:'POST',headers:withKey({'content-type':'application/json'}),body:JSON.stringify(value),
+})
+const sseHeaders={'content-type':'text/event-stream','Set-Cookie':'secret','Access-Control-Allow-Origin':'*','X-Upstream':'private'}
+const utf8=new TextEncoder()
+
+test('SSE opt-in accepts only boolean true and accepts bounded JSON fallback',async()=>{
+  let called=0
+  const respond:typeof fetch=async(url,options)=>{
+    called++
+    assert.equal(url,upstream+'/chat/completions')
+    assert.equal(new Headers(options?.headers).get('accept'),'text/event-stream, application/json')
+    assert.deepEqual(JSON.parse(String(options?.body)),{...payload,stream:true})
+    return Response.json({choices:[]})
+  }
+  for(const invalid of [false,'true',null,1]){
+    assert.equal((await providerRelay(streamingRequest({...payload,stream:invalid}),'chat/completions',respond)).status,400)
+  }
+  const result=await providerRelay(streamingRequest(),'chat/completions',respond)
+  assert.equal(called,1)
+  assert.deepEqual(await result.json(),{choices:[]})
+})
+
+test('SSE relay passes a split UTF-8 event before upstream closes and discards upstream headers',async()=>{
+  let source!:ReadableStreamDefaultController<Uint8Array>
+  const stream=new ReadableStream<Uint8Array>({start(controller){source=controller}})
+  const data=utf8.encode('data: {"piece":"图"}\n\ndata: [DONE]\n\n')
+  const split=data.indexOf(0xe5)+1
+  assert.ok(split>0)
+  const result=await providerRelay(streamingRequest(),'chat/completions',async()=>
+    new Response(stream,{headers:sseHeaders}))
+  assert.equal(result.headers.get('content-type'),'text/event-stream; charset=utf-8')
+  assert.match(result.headers.get('cache-control')??'',/no-store/)
+  for(const name of ['set-cookie','access-control-allow-origin','x-upstream','content-length'])
+    assert.equal(result.headers.get(name),null)
+  const reader=result.body!.getReader()
+  source.enqueue(data.subarray(0,split))
+  assert.deepEqual((await reader.read()).value,data.subarray(0,split))
+  source.enqueue(data.subarray(split))
+  assert.deepEqual((await reader.read()).value,data.subarray(split))
+  source.close()
+  assert.equal((await reader.read()).done,true)
+})
+
+test('SSE relay caps cumulative response bytes and closes its upstream',async()=>{
+  let source!:ReadableStreamDefaultController<Uint8Array>
+  let canceled=false
+  const result=await providerRelay(streamingRequest(),'chat/completions',async()=>new Response(
+    new ReadableStream({start(controller){source=controller},cancel(){canceled=true}}),{headers:sseHeaders}))
+  const reader=result.body!.getReader()
+  source.enqueue(new Uint8Array(750_000))
+  assert.equal((await reader.read()).value?.byteLength,750_000)
+  source.enqueue(new Uint8Array(250_001))
+  await assert.rejects(reader.read())
+  assert.equal(canceled,true)
+})
+
+test('deployed Node adapter delivers SSE before upstream EOF and closes upstream on browser abort',{timeout:5000},async()=>{
+  const downstream=new AbortController()
+  let upstreamSignal:AbortSignal|undefined
+  let markCancel!:()=>void
+  const canceled=new Promise<void>(resolve=>markCancel=resolve)
+  // Test-only transport injection; production entry points use the one-argument adapter.
+  const makeHandler=handleProviderRelay as (op:'chat/completions',send:typeof fetch)=>ReturnType<typeof handleProviderRelay>
+  const server=createServer(makeHandler('chat/completions',async(_url,opts)=>{
+    upstreamSignal=opts?.signal??undefined
+    return new Response(new ReadableStream({
+      start(controller){controller.enqueue(utf8.encode('data: {"first":true}\n\n'))},
+      cancel(){markCancel()},
+    }),{headers:sseHeaders})
+  }))
+  try{
+    await new Promise<void>((resolve,reject)=>{
+      server.once('error',reject)
+      server.listen(0,'127.0.0.1',resolve)
+    })
+    const bound=server.address()
+    assert.ok(bound&&typeof bound==='object')
+    const origin='http://127.0.0.1:'+bound.port
+    const response=await fetch(origin+'/api/provider-relay/chat/completions',{
+      method:'POST',headers:withKey({'content-type':'application/json','x-forwarded-proto':'http',Origin:origin}),
+      body:JSON.stringify({...payload,stream:true}),signal:downstream.signal,
+    })
+    assert.equal(response.status,200)
+    assert.equal(response.headers.get('content-type'),'text/event-stream; charset=utf-8')
+    const reader=response.body!.getReader()
+    assert.equal(new TextDecoder().decode((await reader.read()).value),'data: {"first":true}\n\n')
+    assert.equal(upstreamSignal?.aborted,false)
+    downstream.abort()
+    await canceled
+    assert.equal(upstreamSignal?.aborted,true)
+  }finally{
+    downstream.abort()
+    server.closeAllConnections()
+    await new Promise<void>(resolve=>server.close(()=>resolve()))
+  }
+})

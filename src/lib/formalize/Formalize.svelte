@@ -299,7 +299,7 @@
             {#if busy}
               <Button type="button" onclick={() => { cancelAnalysis(); status = busyKind==='exercise'?'已取消出题。':'已取消识别。' }}>{busyKind==='exercise'?'取消出题':'取消识别'}</Button>
             {:else}
-              <Button type="button" class="primary" disabled={!host} onclick={()=>runVision()}>发送到 {host} 并识别</Button>
+              <Button type="button" class="primary" disabled={!host} onclick={()=>runVision()}>发送</Button>
             {/if}
             {#if onsettings}<Button type="button" onclick={onsettings}>更换模型</Button>{/if}
           {:else}

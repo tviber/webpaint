@@ -1,6 +1,7 @@
 import {providerBase,RELAY_BODY_LIMIT} from '../src/lib/providers/providerEndpoints.js'
 import {isPublicApiBase,NonPublicDestination,sendPublic} from './publicHttps.mjs'
 import {Readable} from 'node:stream'
+import {pipeline} from 'node:stream/promises'
 
 export function allowedRelayBases(config=process.env.WEBPAINT_RELAY_BASES){
   if(config===undefined||config.trim()==='*')return null
@@ -16,6 +17,8 @@ export function allowedRelayBases(config=process.env.WEBPAINT_RELAY_BASES){
 }
 
 const noCache={'cache-control':'private, no-store, max-age=0','x-content-type-options':'nosniff','content-type':'application/json; charset=utf-8'}
+const responseLimit=1_000_000
+const eventStreamHeaders={...noCache,'content-type':'text/event-stream; charset=utf-8','x-accel-buffering':'no'}
 const fail=(status,message)=>Response.json({error:{message}},{status,headers:noCache})
 class LimitError extends Error {}
 
@@ -35,15 +38,57 @@ async function readText(body,limit) {
     void reader.cancel().catch(()=>{})
   }
 }
+function boundedStream(body,signal,limit){
+  const reader=body.getReader()
+  let bytes=0,done=false
+  function finish(){
+    if(done)return false
+    done=true
+    signal.removeEventListener('abort',abort)
+    return true
+  }
+  function abort(){
+    if(!finish())return
+    streamController.error(signal.reason)
+    void reader.cancel(signal.reason).catch(()=>{})
+  }
+  let streamController
+  return new ReadableStream({
+    start(controller){
+      streamController=controller
+      signal.addEventListener('abort',abort,{once:true})
+      if(signal.aborted)abort()
+    },
+    async pull(controller){
+      try {
+        const result=await reader.read()
+        if(done)return
+        if(result.done){finish();controller.close();return}
+        bytes+=result.value.byteLength
+        if(bytes>limit)throw new LimitError()
+        controller.enqueue(result.value)
+      }catch(error){
+        if(!finish())return
+        controller.error(error)
+        void reader.cancel(error).catch(()=>{})
+      }
+    },
+    cancel(reason){
+      if(!finish())return
+      return reader.cancel(reason).catch(()=>{})
+    },
+  },{highWaterMark:0})
+}
 const record=v=>!!v&&typeof v==='object'&&!Array.isArray(v)?v:{}
 function recognitionPayload(body) {
   let payload
   try {payload=record(JSON.parse(body))}catch{return null}
-  const allowed=new Set(['model','messages','max_tokens','max_completion_tokens'])
+  const allowed=new Set(['model','messages','max_tokens','max_completion_tokens','stream'])
   if(Object.keys(payload).some(key=>!allowed.has(key)) || typeof payload.model!=='string' ||
      !/^[^\s\u0000-\u001f\u007f]{1,240}$/u.test(payload.model))return null
   if((payload.max_tokens!==4500&&payload.max_completion_tokens!==4500) ||
      (payload.max_tokens!==undefined&&payload.max_completion_tokens!==undefined))return null
+  if(payload.stream!==undefined&&payload.stream!==true)return null
   if(!Array.isArray(payload.messages)||payload.messages.length!==2)return null
   const system=record(payload.messages[0]), user=record(payload.messages[1])
   if(system.role!=='system'||typeof system.content!=='string'||system.content.length>16_000||
@@ -56,8 +101,8 @@ function recognitionPayload(body) {
     if(text.type!=='text'||typeof text.text!=='string'||text.text.length>128_000)return null
     content.push({type:'text',text:text.text})
   }
-  return JSON.stringify({model:payload.model,...(payload.max_tokens!==undefined?{max_tokens:4500}:{max_completion_tokens:4500}),
-    messages:[{role:'system',content:system.content},{role:'user',content}]})
+  return {stream:payload.stream===true,body:JSON.stringify({model:payload.model,...(payload.max_tokens!==undefined?{max_tokens:4500}:{max_completion_tokens:4500}),
+    ...(payload.stream===true?{stream:true}:{}),messages:[{role:'system',content:system.content},{role:'user',content}]})}
 }
 
 export async function providerRelay(request,op,send=sendPublic,allowed=allowedRelayBases()) {
@@ -81,7 +126,7 @@ export async function providerRelay(request,op,send=sendPublic,allowed=allowedRe
   }
 
   const headers={Authorization:auth,Accept:'application/json'}
-  let payload
+  let payload,stream=false
   if(op==='chat/completions'){
     if(!/^application\/json(?:\s*;|$)/i.test(request.headers.get('content-type')??''))
       return fail(415,'请使用 JSON 请求。')
@@ -90,22 +135,43 @@ export async function providerRelay(request,op,send=sendPublic,allowed=allowedRe
     try {
       const validated=recognitionPayload(await readText(request.body,RELAY_BODY_LIMIT))
       if(!validated)return fail(400,'识别请求格式不正确。')
-      payload=validated
+      payload=validated.body
+      stream=validated.stream
     }catch(error){return error instanceof LimitError?fail(413,large):fail(400,'未能读取识别请求。')}
     headers['Content-Type']='application/json'
+    if(stream){
+      headers.Accept='text/event-stream, application/json'
+      headers['Accept-Encoding']='identity'
+    }
   }
 
   const timeout=AbortSignal.timeout(op==='models'?10_000:45_000)
+  const signal=AbortSignal.any([request.signal,timeout])
   try {
-    const upstream=await send(base+'/'+op,{method,headers,body:payload,redirect:'error',cache:'no-store',
-      signal:AbortSignal.any([request.signal,timeout])})
+    const upstream=await send(base+'/'+op,{method,headers,body:payload,redirect:'error',cache:'no-store',signal})
     if(upstream.status>=300&&upstream.status<400 || upstream.status===204 || upstream.status===205){
       void upstream.body?.cancel().catch(()=>{})
       return fail(502,'服务商未返回可读结果。')
     }
-    const output=await readText(upstream.body,1_000_000)
-    if(!/^application\/json(?:\s*;|$)/i.test(upstream.headers.get('content-type')??'') || !output)
+    const type=upstream.headers.get('content-type')??''
+    if(stream&&upstream.ok&&upstream.body&&/^text\/event-stream(?:\s*;|$)/i.test(type)){
+      const encoding=upstream.headers.get('content-encoding')
+      if(encoding&&encoding.toLowerCase()!=='identity'){
+        void upstream.body.cancel().catch(()=>{})
+        return fail(502,'服务商返回了不支持的流编码。')
+      }
+      if(Number(upstream.headers.get('content-length'))>responseLimit){
+        void upstream.body.cancel().catch(()=>{})
+        return fail(502,'服务商返回的数据太大。')
+      }
+      return new Response(boundedStream(upstream.body,signal,responseLimit),{status:upstream.status,headers:eventStreamHeaders})
+    }
+    if(!/^application\/json(?:\s*;|$)/i.test(type)){
+      void upstream.body?.cancel().catch(()=>{})
       return fail(upstream.ok?502:upstream.status,'服务商未返回 JSON。')
+    }
+    const output=await readText(upstream.body,responseLimit)
+    if(!output)return fail(upstream.ok?502:upstream.status,'服务商未返回 JSON。')
     return new Response(output,{status:upstream.status,headers:noCache})
   }catch(error){
     if(error instanceof NonPublicDestination)return Response.json({error:{message:'服务商域名指向受限网络。'}},
@@ -116,9 +182,16 @@ export async function providerRelay(request,op,send=sendPublic,allowed=allowedRe
 }
 
 // Vercel Node adapter: use the stable IncomingMessage/ServerResponse contract.
-export function handleProviderRelay(operation){
+export function handleProviderRelay(operation,send=sendPublic){
   return async (req,res)=>{
+    const disconnected=new AbortController()
+    const disconnect=()=>{
+      if(!res.writableFinished)disconnected.abort()
+    }
+    req.once('aborted',disconnect)
+    res.once('close',disconnect)
     try{
+      if(req.aborted||res.destroyed){disconnect();return}
       const requestHeaders=new Headers()
       for(const [key,value] of Object.entries(req.headers)){
         if(Array.isArray(value))for(const item of value)requestHeaders.append(key,item)
@@ -131,20 +204,32 @@ export function handleProviderRelay(operation){
       const target=new URL(req.url,underlying.origin)
       url.pathname=target.pathname
       url.search=target.search
-      const init={method:req.method,headers:requestHeaders}
+      const init={method:req.method,headers:requestHeaders,signal:disconnected.signal}
       if(req.method==='POST'){
         if(Buffer.isBuffer(req.body)||typeof req.body==='string')init.body=req.body
         else if(req.body!==undefined)init.body=JSON.stringify(req.body)
         else if(!req.readableEnded){init.body=Readable.toWeb(req);init.duplex='half'}
       }
-      const result=await providerRelay(new Request(url,init),operation)
+      const result=await providerRelay(new Request(url,init),operation,send)
+      if(disconnected.signal.aborted){
+        void result.body?.cancel().catch(()=>{})
+        return
+      }
       res.statusCode=result.status
       for(const [key,value] of result.headers)res.setHeader(key,value)
-      res.end(result.body?await result.text():'')
+      if(result.body){
+        if(result.headers.get('content-type')?.startsWith('text/event-stream'))res.flushHeaders()
+        await pipeline(Readable.fromWeb(result.body),res)
+      }else res.end()
     }catch{
+      if(res.destroyed||disconnected.signal.aborted)return
+      if(res.headersSent){res.destroy();return}
       res.statusCode=400
       for(const [key,value] of Object.entries(noCache))res.setHeader(key,value)
       res.end(JSON.stringify({error:{message:'未能读取转发请求。'}}))
+    }finally{
+      req.off('aborted',disconnect)
+      res.off('close',disconnect)
     }
   }
 }

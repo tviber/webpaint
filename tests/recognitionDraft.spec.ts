@@ -2,7 +2,7 @@ import {expect,test,type Page} from '@playwright/test'
 
 const endpoint='https://vision.example/v1/chat/completions'
 const cors={'access-control-allow-origin':'*','access-control-allow-headers':'content-type'}
-const send = (page:Page) => page.getByRole('button',{name:/发送到 vision.example 并识别/}).click()
+const send = (page:Page) => page.getByRole('button',{name:'发送',exact:true}).click()
 const field = (page:Page,label:string) => page.getByLabel(label,{exact:true})
 const dynamicNames=(page:Page)=>page.locator('.field-row > label').allTextContents()
 const completion=(value:unknown)=>({choices:[{message:{content:JSON.stringify(value)}}]})

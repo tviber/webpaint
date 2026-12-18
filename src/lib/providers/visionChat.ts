@@ -1,4 +1,5 @@
 import {requestProvider, type ProviderConnection} from './transport.ts'
+import {completionText,readVisionStream,requireComplete} from './visionStream.ts'
 
 export type VisionSettings = ProviderConnection & {model:string}
 
@@ -26,7 +27,7 @@ async function boundedText(response:Response,maxBytes:number,limitMessage:string
 
 // One scoped image and optional text, shared by all OpenAI-compatible vision features.
 export async function visionChat(settings:VisionSettings, image:string, rules:string, data:string,
-  signal:AbortSignal, send=fetch, action='识别'):Promise<string> {
+  signal:AbortSignal, send=fetch, action='识别', onUpdate?:(text:string)=>void):Promise<string> {
   if (!/^data:image\/(?:png|jpeg|webp);base64,[A-Za-z\d+/=]+$/.test(image) || image.length > 8_000_000) {
     throw Error('无法发送选区，请缩小选区再试。')
   }
@@ -39,29 +40,38 @@ export async function visionChat(settings:VisionSettings, image:string, rules:st
       ...(data?[{type:'text',text:data}]:[]),
     ]},
   ]
-  function request(tokenLimit:'max_tokens'|'max_completion_tokens'){
-    const body=JSON.stringify({model:settings.model.trim(),[tokenLimit]:4500,messages})
-    return requestProvider(settings,'chat/completions',signal,body,send)
+  let stream=!!onUpdate, limit:'max_tokens'|'max_completion_tokens'='max_tokens'
+  function request(){
+    const body=JSON.stringify({model:settings.model.trim(),[limit]:4500,messages,...(stream?{stream:true}:{})})
+    return requestProvider(settings,'chat/completions',signal,body,send,stream)
   }
 
-  let response=await request('max_tokens')
-  if(response.status===400){
-    // Only retry an explicit parameter rejection, never an uncertain inference.
+  let response=await request()
+  // Only retry explicit parameter rejections, never an uncertain inference.
+  for(let retry=0;retry<2&&response.status===400;retry++){
     let detail:Record<string,unknown>={}
     try{detail=record(record(JSON.parse(await boundedText(response,12_000,limitMessage))).error)}catch{}
     const message=typeof detail.message==='string'?detail.message.slice(0,1600):''
-    if(detail.param==='max_tokens' && /unsupported|not supported|invalid|max_completion_tokens/i.test(message)){
-      response=await request('max_completion_tokens')
-    }
+    if(limit==='max_tokens'&&detail.param==='max_tokens'&&/unsupported|not supported|invalid|max_completion_tokens/i.test(message)){
+      limit='max_completion_tokens'
+    }else if(stream&&detail.param==='stream'&&/unsupported|not supported|invalid/i.test(message)){
+      stream=false
+    }else break
+    response=await request()
   }
   if (!response.ok) {
     void response.body?.cancel().catch(()=>{})
     throw Error(`${action}失败（HTTP ${response.status}）。`)
   }
+  if(onUpdate&&/^text\/event-stream(?:\s*;|$)/i.test(response.headers.get('content-type')??''))
+    return readVisionStream(response,signal,onUpdate)
   const text=await boundedText(response,200_000,limitMessage)
   let body: Record<string, unknown>
   try { body = record(JSON.parse(text)) } catch { throw Error(`无法读取${action}结果，请重试。`) }
-  const dataText = Array.isArray(body.choices) ? record(record(body.choices[0]).message).content : undefined
-  if (typeof dataText !== 'string') throw Error(`没有收到${action}结果，请重试。`)
+  const choice=Array.isArray(body.choices)?record(body.choices[0]):{}
+  requireComplete(choice.finish_reason)
+  const dataText=completionText(record(choice.message).content)
+  if (!dataText.trim()) throw Error(`没有收到${action}结果，请重试。`)
+  onUpdate?.(dataText)
   return dataText
 }

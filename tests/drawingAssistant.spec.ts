@@ -4,7 +4,7 @@ const endpoint='https://vision.example/v1/chat/completions'
 const cors={'access-control-allow-origin':'*','access-control-allow-headers':'content-type'}
 const answer=(value:unknown)=>({choices:[{message:{content:JSON.stringify(value)}}]})
 const command={kind:'rect',x1:450,y1:400,x2:850,y2:750,fill:'#ca304a'}
-const submit=(page:Page)=>page.getByRole('button',{name:/发送到 vision.example 并画草稿/}).click()
+const submit=(page:Page)=>page.getByRole('button',{name:'发送',exact:true}).click()
 const snapshot=(page:Page)=>page.getByLabel('画布内容',{exact:true}).evaluate((node:HTMLCanvasElement)=>node.toDataURL())
 async function open(page:Page,prompt='延续现有内容，在右侧加红框'){
   await page.addInitScript(()=>{
@@ -265,7 +265,7 @@ test('search and choose a non-default model by provider without changing the glo
   await expect(models.locator('option')).toHaveCount(2)
   await models.selectOption({label:'vision-alt · 绘图服务商'})
   await page.getByLabel('想接着画什么？').fill('画一个框')
-  await page.getByRole('button',{name:/发送到 draw.example 并画草稿/}).click()
+  await page.getByRole('button',{name:'发送',exact:true}).click()
   await expect(page.getByText('备用模型草稿',{exact:true})).toBeVisible()
   expect(requests).toEqual(['vision-alt'])
   await models.selectOption('')
@@ -273,7 +273,7 @@ test('search and choose a non-default model by provider without changing the glo
   await page.getByRole('button',{name:'关闭帮我画'}).click()
   await page.keyboard.press('Control+a')
   await page.getByRole('button',{name:'选区识别'}).click()
-  await expect(page.getByRole('button',{name:/发送到 vision.example 并识别/})).toBeVisible()
+  await expect(page.getByRole('button',{name:'发送',exact:true})).toBeVisible()
   expect(await page.evaluate(()=>JSON.parse(localStorage.getItem('webpaint:providers:1')!).defaultModel))
     .toEqual({providerId:'first',modelId:'vision-main'})
 })
@@ -291,5 +291,61 @@ test('a healthy explicit image model works when no global default is configured'
   await expect(page.getByText('请选择用于画图的模型。',{exact:true})).toBeVisible()
   await page.getByRole('combobox',{name:'画图模型'}).selectOption({label:'vision-alt · 绘图服务商'})
   await page.getByLabel('想接着画什么？').fill('画一个框')
-  await expect(page.getByRole('button',{name:/发送到 draw.example 并画草稿/})).toBeEnabled()
+  await expect(page.getByRole('button',{name:'发送',exact:true})).toBeEnabled()
+})
+
+test('streamed public reply is readable before the plan arrives, without raw instructions or hidden reasoning',async({page})=>{
+  await page.setViewportSize({width:390,height:760})
+  await page.addInitScript(()=>{
+    const original=window.fetch.bind(window),encoder=new TextEncoder()
+    window.fetch=(input,...rest)=>{
+      if(!String(input).startsWith('https://vision.example/v1/chat/completions'))return original(input,...rest)
+      return Promise.resolve(new Response(new ReadableStream({
+        start(controller){
+          const emit=(delta:unknown,reason:unknown=null)=>controller.enqueue(encoder.encode(
+            'data: '+JSON.stringify({choices:[{delta,finish_reason:reason}]})+'\n\n'))
+          emit({reasoning_content:'不应显示的独立推理字段'})
+          emit({content:'<thi'})
+          emit({content:'nk>不应显示的标签内容</think>我会在右侧补一个框。\n'})
+          Object.assign(window,{finishDrawingStream:()=>{
+            emit({content:'```json\n'+JSON.stringify({description:'框已准备',commands:[
+              {kind:'rect',x1:450,y1:400,x2:850,y2:750,fill:'#ca304a'},
+            ]})+'\n```'})
+            emit({},'stop')
+            controller.enqueue(encoder.encode('data: [DONE]\n\n'))
+            controller.close()
+          }})
+        },
+      }),{headers:{'content-type':'text/event-stream'}}))
+    }
+  })
+  await open(page)
+  const sendButton=page.getByRole('button',{name:'发送',exact:true})
+  await expect(sendButton).toHaveText('发送')
+  await submit(page)
+  const box=page.getByRole('region',{name:'模型回复'})
+  const progress=box.getByRole('status')
+  await expect(progress).toHaveText('正在准备画图方案…')
+  await expect(progress).toHaveCSS('color','rgb(70, 86, 113)')
+  await expect(box).toBeInViewport()
+  await expect(box.getByText('我会在右侧补一个框。',{exact:true})).toBeVisible()
+  await expect(box.getByText(/不应显示/)).toHaveCount(0)
+  await expect(page.getByRole('button',{name:'应用到画布'})).toHaveCount(0)
+  await page.evaluate(()=>(window as typeof window&{finishDrawingStream:()=>void}).finishDrawingStream())
+  await expect(page.getByRole('button',{name:'应用到画布'})).toBeVisible()
+  await expect(box.getByText(/commands|不应显示/)).toHaveCount(0)
+})
+
+test('a prose-only model result stays visible and cannot create a draft',async({page})=>{
+  await page.route(endpoint,async route=>{
+    if(route.request().method()==='OPTIONS')return route.fulfill({status:204,headers:cors})
+    await route.fulfill({headers:cors,json:{choices:[{message:{content:[
+      {type:'text',text:'这个位置太窄，请扩大选区。'},
+    ]}}]}})
+  })
+  await open(page)
+  await submit(page)
+  await expect(page.getByRole('region',{name:'模型回复'}).getByText('这个位置太窄，请扩大选区。')).toBeVisible()
+  await expect(page.getByRole('alert')).toContainText('没有返回可用的画图指令')
+  await expect(page.getByRole('button',{name:'应用到画布'})).toHaveCount(0)
 })

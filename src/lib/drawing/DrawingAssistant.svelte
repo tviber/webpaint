@@ -1,5 +1,5 @@
 <script lang="ts">
-  import {onDestroy,untrack} from 'svelte'
+  import {onDestroy,untrack,tick} from 'svelte'
   import {Button} from '@ui-sdk/svelte/button'
   import {ScanLine, X, Sparkles, Check} from '@lucide/svelte'
   import FieldSelect from '../ui/FieldSelect.svelte'
@@ -33,6 +33,10 @@
   })
   let instruction=$state('')
   let progress=$state('')
+  let liveReply=$state('')
+  let replyBox=$state<HTMLElement>()
+  let reviewBox=$state<HTMLElement>()
+  let seconds=$state(0)
   let error=$state('')
   let notice=$state('')
   let pending=$state(false)
@@ -93,11 +97,20 @@
     baseRevision=undefined
     chosenSelection=null
     progress=''
+    liveReply=''
   }
   function cancel(){
     clearPlan()
     error=''
     notice='已取消。'
+  }
+  function reveal(element:HTMLElement|undefined){
+    const panel=element?.closest('.panel')
+    if(!element||!panel)return
+    const target=element.getBoundingClientRect(),viewport=panel.getBoundingClientRect()
+    if(target.bottom>viewport.bottom-8){
+      panel.scrollTop+=Math.min(target.bottom-viewport.bottom+8,Math.max(0,target.top-viewport.top-8))
+    }
   }
   async function send(){
     if(!paint||!provider||pending||!host||!instruction.trim())return
@@ -118,12 +131,17 @@
     const active=controller,id=serial
     const timeout=setTimeout(()=>active.abort(),50_000)
     pending=true
+    seconds=0
+    const started=Date.now()
+    const timer=setInterval(()=> {if(id===serial)seconds=Math.floor((Date.now()-started)/1000)},1000)
     progress='正在准备画图方案…'
+    void tick().then(()=>{if(id===serial)reveal(replyBox)})
     try{
       const last=lastApplied && lastApplied.revision===frame.revision && contains(frame.scope,lastApplied.scope)?lastApplied:undefined
       const result=await requestDrawing({instruction:text,frame,provider,style:{color,width},signal:active.signal,
         captureDetail:region=>selectionStillCurrent()?editor.captureDrawing(range,{frame,region}):null,
-        lastApplied:last,onInspect:()=>{if(id===serial)progress='正在看局部细节…'},
+        lastApplied:last,onReply:text=>{if(id===serial)liveReply=text},
+        onInspect:()=>{if(id===serial)progress='正在看局部细节…'},
       })
       if(id!==serial)return
       if(!selectionStillCurrent()){clearPlan();error='选区已变更。请重新发送。';return}
@@ -137,10 +155,12 @@
         return
       }
       proposed={frame,result,instruction:text}
+      void tick().then(()=>{if(id===serial)reveal(reviewBox)})
     }catch(cause){
       if(id===serial)error=active.signal.aborted?'等待超时。请重试。':cause instanceof Error?cause.message:'未能生成方案。'
     }finally{
       clearTimeout(timeout)
+      clearInterval(timer)
       if(id===serial){pending=false;controller=undefined;progress=''}
     }
   }
@@ -189,18 +209,24 @@
       {#if pending}
         <Button type="button" class="plain" onclick={cancel}>取消</Button>
       {:else if !proposed}
-        <Button type="submit" class="primary send" disabled={!instruction.trim()||!paint}>发送到 {host} 并画草稿</Button>
+        <Button type="submit" class="primary send" disabled={!instruction.trim()||!paint}>发送</Button>
       {/if}
     {:else}
       <p class="scope-note">{choices.length ? '请选择用于画图的模型。' : '先在模型设置中启用支持图片的模型。'}</p>
     {/if}
   </form>
 
-  {#if pending}<p class="notice" role="status">{progress}</p>{/if}
+  {#if pending||liveReply}
+    <section class="reply" aria-label="模型回复" bind:this={replyBox}>
+      <div class="reply-heading"><strong>模型回复</strong>{#if pending}<span aria-hidden="true">{seconds} 秒</span>{/if}</div>
+      {#if pending}<p class="drawing-progress" role="status">{progress}</p>{/if}
+      {#if liveReply}<p class="reply-text">{liveReply}</p>{/if}
+    </section>
+  {/if}
   {#if proposed}
-    <section class="review" aria-label="画图方案">
+    <section class="review" aria-label="画图方案" bind:this={reviewBox}>
       <div class="review-title"><ScanLine size={15}/><strong>画布预览</strong><small>{proposed.result.commands.length} 笔</small></div>
-      {#if proposed.result.description}<p>{proposed.result.description}</p>{/if}
+      {#if proposed.result.description && proposed.result.description!==liveReply}<p>{proposed.result.description}</p>{/if}
       <small>发送范围：{proposed.frame.scope.width} × {proposed.frame.scope.height} px</small>
       <div class="review-actions">
         <Button class="primary" onclick={apply}><Check size={15}/>应用到画布</Button>
@@ -208,7 +234,7 @@
       </div>
     </section>
   {/if}
-  {#if error}<p class="notice error" role="alert">{error}</p>{:else if notice}<p class="notice" role="status">{notice}</p>{/if}
+  {#if error}<p class="drawing-status error" role="alert">{error}</p>{:else if notice}<p class="drawing-status" role="status">{notice}</p>{/if}
 </section>
 
 <style>
@@ -225,11 +251,15 @@
   .model-search { min-width:0; width:100%; border:1px solid var(--line); border-radius:5px; padding:6px 8px; background:#f9fbff; }
   small,.scope-note { color:var(--muted); }
   .scope-note { margin:0; font-size:11px; line-height:1.45; }
-  .review,.notice { margin:0 14px 12px; padding:10px; border:1px solid var(--line); border-radius:7px; background:#f6f9ff; }
+  .review,.reply,.drawing-status { margin:0 14px 12px; padding:10px; border:1px solid var(--line); border-radius:7px; background:#f6f9ff; }
   .review-title small { margin-left:auto; }
   .review p { margin:8px 0; overflow-wrap:anywhere; }
   .review-actions { flex-wrap:wrap; margin-top:8px; }
-  .notice { overflow-wrap:anywhere; }
+  .drawing-status,.reply { color:var(--ink,#182334); overflow-wrap:anywhere; }
+  .reply-heading { display:flex; justify-content:space-between; gap:8px; }
+  .reply-heading span,.drawing-progress { color:#465671; }
+  .drawing-progress,.reply-text { margin:6px 0 0; }
+  .reply-text { white-space:pre-wrap; max-block-size:140px; overflow:auto; }
   .error { color:#962a36; background:#fff2f1; border-color:#f5d4d7; }
   .assistant :global(.dismiss) { border-color:transparent; }
   .assistant :global(.send) { width:100%; white-space:normal; overflow-wrap:anywhere; }

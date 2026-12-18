@@ -82,3 +82,67 @@ test('a stale detail and a cancelled request never send a second inference',asyn
     assert.equal(count,1)
   }
 })
+
+test('drawing parses a public reply around one fenced plan without taking braces inside quoted labels as commands',()=>{
+  const raw='<think>hidden scratchpad {"commands":[]}</think>先加一个框。\n'+
+    '```json\n'+json({description:'补上标签',commands:[{kind:'text',x:30,y:40,text:'集合 {A, B}，引用 "x"'}]})+
+    '\n```\n以上是草稿。'
+  const result=readDrawingResult(raw,scope,style,false)
+  assert.deepEqual(result,{description:'补上标签',commands:[{kind:'text',x:9,y:8,text:'集合 {A, B}，引用 "x"',color:style.color,size:22}]})
+  const literal=readDrawingResult(json({commands:[{kind:'text',x:8,y:9,text:'<think>literal label</think>'}]}),scope,style,false)
+  assert.equal('commands' in literal && literal.commands[0].kind==='text' && literal.commands[0].text,'<think>literal label</think>')
+  assert.throws(()=>readDrawingResult('文字\n{"commands":[',scope,style,false),/没有写完/)
+  assert.throws(()=>readDrawingResult('文字',scope,style,false),/没有返回可用/)
+  assert.throws(()=>readDrawingResult('{"description":"a","commands":[]} {"description":"b","commands":[]}',scope,style,false),/多个/)
+})
+
+test('a streaming completion yields public content before completion and suppresses vendor reasoning',async()=>{
+  const updates:string[]=[]
+  const wire=(delta:unknown,reason:unknown=null)=>'data: '+json({choices:[{delta,finish_reason:reason}]})+'\r\n\r\n'
+  const frames=[
+    wire({reasoning_content:'不公开的内容'}),
+    wire({content:'先加一个框。\n'}),
+    wire({content:'```json\n'+json({description:'框已准备',commands:[
+      {kind:'rect',x1:100,y1:100,x2:300,y2:300},
+    ]})+'\n```'}),
+    wire({},'stop'),'data: [DONE]\r\n\r\n',
+  ]
+  let n=0
+  const result=await requestDrawing({instruction:'框',frame,style,provider:preference,signal:new AbortController().signal,
+    onReply:text=>updates.push(text),
+  },async(_target,init)=>{
+    assert.equal(JSON.parse(String(init?.body)).stream,true)
+    const all=new TextEncoder().encode(frames.join(''))
+    return new Response(new ReadableStream({pull(controller){
+      if(n>=all.length)controller.close()
+      else {controller.enqueue(all.slice(n,n+3));n+=3}
+    }}),{headers:{'content-type':'text/event-stream; charset=utf-8'}})
+  })
+  assert.equal(updates[0],'先加一个框。')
+  assert.doesNotMatch(updates.join(' '),/不公开|commands/)
+  assert.equal(result.commands[0].kind,'rect')
+})
+
+test('explicit stream rejection retries as JSON, with public text parts accepted and truncated streams rejected',async()=>{
+  const base={instruction:'框',frame,style,provider:preference,signal:new AbortController().signal,onReply:()=>{}}
+  let attempts=0
+  const result=await requestDrawing(base,async(_input,init)=>{
+    const body=JSON.parse(String(init?.body))
+    if(++attempts===1){
+      assert.equal(body.stream,true)
+      return Response.json({error:{param:'stream',message:'stream is not supported'}},{status:400})
+    }
+    assert.equal(body.stream,undefined)
+    return Response.json({choices:[{message:{content:[
+      {type:'text',text:'先加一条线。\n'},
+      {type:'text',text:json({description:'完成',commands:[{kind:'line',x1:100,y1:100,x2:300,y2:300}]})},
+    ]}}]})
+  })
+  assert.equal(attempts,2)
+  assert.equal(result.commands[0].kind,'line')
+  for(const finish of [null,'length']){
+    const wire='data: '+json({choices:[{delta:{content:'{"commands":[]}'},finish_reason:finish}]})+'\n\n'
+    await assert.rejects(requestDrawing(base,async()=>new Response(wire,{headers:{'content-type':'text/event-stream'}})),
+      finish===null?/中途断开/:/没有写完/)
+  }
+})
