@@ -2,12 +2,13 @@ import assert from 'node:assert/strict'
 import {createServer} from 'node:http'
 import {test} from 'node:test'
 import {allowedRelayBases,handleProviderRelay,providerRelay} from '../../../server/providerRelay.mjs'
-import {DASHSCOPE_PAYG_BASE,defaultConnection,isRestrictedAlibabaPlan,requestProvider,RELAY_BODY_LIMIT} from './transport.ts'
+import {connectionMode,requestProvider,RELAY_BODY_LIMIT} from './transport.ts'
+import {isPublicAddress,isPublicApiBase,pinLookup,resolvePublicAddress} from '../../../server/publicHttps.mjs'
 import {analyzeCrop} from '../formalize/model.ts'
 import {fetchModels} from './settings.ts'
 
 const origin='https://webpaint.cp4.fun'
-const upstream=DASHSCOPE_PAYG_BASE
+const upstream='https://dashscope.aliyuncs.com/compatible-mode/v1'
 const mockKey='mock-test-key'
 const image='data:image/png;base64,AAAA'
 const payload={
@@ -19,12 +20,11 @@ const payload={
 const request=(path:string,init?:RequestInit)=>new Request(origin+'/api/provider-relay/'+path,init)
 const withKey=(headers?:Record<string,string>)=>({'X-WebPaint-Provider':upstream,...headers,Authorization:'Bearer '+mockKey})
 
-test('relay destinations are deployment configuration, never picked by arbitrary client URLs',()=>{
-  assert.equal(defaultConnection(upstream),'relay')
-  assert.equal(defaultConnection('https://other.example/v1'),'direct')
-  assert.ok(allowedRelayBases().has(upstream))
-  assert.deepEqual([...allowedRelayBases('https://another.example/workspace/v1, https://10.1.2.3/v1, http://insecure.example/v1, https://localhost/v1')],['https://another.example/workspace/v1'])
-  assert.equal(allowedRelayBases('').size,0)
+test('relays use public destinations by default and support optional deployment allowlists',()=>{
+  assert.equal(connectionMode({base:upstream,token:''}),'direct')
+  assert.equal(allowedRelayBases('*'),null)
+  assert.deepEqual([...allowedRelayBases('https://another.example/workspace/v1, https://10.1.2.3/v1, http://insecure.example/v1, https://localhost/v1')!],['https://another.example/workspace/v1'])
+  assert.equal(allowedRelayBases('')?.size,0)
 })
 test('relay only sends the key to the fixed vendor path and strips other headers and cacheability',async()=>{
   const res=await providerRelay(request('models',{headers:withKey({Cookie:'secret',Origin:origin,'Sec-Fetch-Site':'same-origin'})}),'models',async(url,opts)=>{
@@ -47,8 +47,7 @@ test('unauthenticated requests, wrong methods, forged cross-site destinations an
   const noCall:typeof fetch=()=>Promise.reject(new Error('must not contact upstream'))
   const statuses=[
     [request('models'),'models',401],
-    [request('models',{headers:{...withKey(),Authorization:'Bearer sk-sp-not-a-real-key'}}),'models',400],
-    [request('models',{headers:withKey({Origin:'https://other.example'})}),'models',403],
+        [request('models',{headers:withKey({Origin:'https://other.example'})}),'models',403],
     [request('models',{headers:withKey({'X-WebPaint-Provider':'https://evil.example/v1'})}),'models',403],
     [request('models',{headers:withKey({'X-WebPaint-Provider':'https://127.0.0.1/v1'})}),'models',403],
     [request('models',{headers:withKey({'X-WebPaint-Provider':upstream+'/../models'})}),'models',403],
@@ -58,7 +57,7 @@ test('unauthenticated requests, wrong methods, forged cross-site destinations an
     [request('chat/completions',{method:'POST',headers:withKey({'Content-Type':'application/json','Content-Length':String(RELAY_BODY_LIMIT+1)})}),'chat/completions',413],
     [request('chat/completions',{method:'POST',headers:withKey({'Content-Type':'application/json'}),body:' '.repeat(RELAY_BODY_LIMIT+1)}),'chat/completions',413],
   ] as const
-  for(const [req,op,expected] of statuses)assert.equal((await providerRelay(req,op,noCall)).status,expected)
+  for(const [req,op,expected] of statuses)assert.equal((await providerRelay(req,op,noCall,allowedRelayBases(upstream))).status,expected)
 })
 test('recognition forwards only bounded inline image and text; refuses external image URLs',async()=>{
   const post=(body:unknown)=>request('chat/completions',{method:'POST',headers:withKey({'content-type':'application/json'}),body:JSON.stringify(body)})
@@ -92,9 +91,9 @@ test('app sends list and image/text requests via same origin and blocks oversize
       assert.equal(String(url),origin+'/api/provider-relay/models')
       assert.equal(new Headers(opts?.headers).get('authorization'),'Bearer '+mockKey)
       return Response.json({data:[{id:'qwen-vl-max'}]})
-    })
+    },'relay')
     assert.equal(discovered[0].id,'qwen-vl-max')
-    const settings={base:upstream,token:mockKey,model:'qwen-vl-max'}
+    const settings={base:upstream,token:mockKey,model:'qwen-vl-max',connection:'relay' as const}
     await analyzeCrop(image,settings,signal,async(url,opts)=>{
       assert.equal(String(url),origin+'/api/provider-relay/chat/completions')
       assert.equal(opts?.redirect,'error')
@@ -111,19 +110,45 @@ test('app sends list and image/text requests via same origin and blocks oversize
   }
 })
 
-test('official restricted plans and sk-sp keys are rejected locally without contacting any provider',async()=>{
+test('neither provider URLs nor bearer credentials are classified by subscription plan',async()=>{
   const signal=new AbortController().signal
-  const rejects=async()=>{throw Error('network must not run')}
-  for(const base of ['https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1','https://coding.dashscope.aliyuncs.com/v1']){
-    assert.ok(isRestrictedAlibabaPlan(base))
-    await assert.rejects(fetchModels(base,mockKey,signal,rejects),/按量付费/)
-    await assert.rejects(analyzeCrop(image,{base,token:mockKey,model:'test'},signal,rejects),/按量付费/)
-  }
-  const wrongKey='sk-sp-not-a-real-key'
-  await assert.rejects(fetchModels(upstream,wrongKey,signal,rejects),/按量付费/)
-  await assert.rejects(analyzeCrop(image,{base:upstream,token:wrongKey,model:'test'},signal,rejects),/按量付费/)
+  const base='https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1',token='sk-sp-example-only'
+  const models=await fetchModels(base,token,signal,async(url,options)=>{
+    assert.equal(String(url),base+'/models')
+    assert.equal(new Headers(options?.headers).get('authorization'),'Bearer '+token)
+    return Response.json({data:[{id:'vision'}]})
+  })
+  assert.equal(models[0].id,'vision')
+  const anyPublic=await providerRelay(request('models',{headers:{...withKey({'X-WebPaint-Provider':base}),Authorization:'Bearer '+token}}),'models',
+    async (url,options)=>{
+      assert.equal(url,base+'/models')
+      assert.equal(new Headers(options?.headers).get('authorization'),'Bearer '+token)
+      return Response.json({data:[]})
+    },null)
+  assert.equal(anyPublic.status,200)
 })
 
+test('network checks reject local and special-purpose addresses, even among mixed DNS answers',async()=>{
+  for(const address of [
+    '127.0.0.1','10.0.0.1','169.254.169.254','100.100.100.200','172.16.0.1','192.168.1.1',
+    '168.63.129.16','0.0.0.0','224.5.0.0','::1','::ffff:10.0.0.1','fd00:ec2::254',
+    'fe80::1','2002:7f00:1::1','2001:db8::1','3fff::1','64:ff9b::7f00:1',
+  ])assert.equal(isPublicAddress(address),false,address)
+  for(const address of ['1.1.1.1','2606:4700:4700::1111'])assert.equal(isPublicAddress(address),true,address)
+  for(const base of ['https://localhost/v1','https://0x7f000001/v1','https://example.org/%2fsecret/v1',
+    'https://test.home.arpa/v1','https://host.internal/v1','https://[::ffff:127.0.0.1]/v1','https://api.example.org:8443/v1'])
+    assert.equal(isPublicApiBase(base),false,base)
+  const aborter=new AbortController()
+  await assert.rejects(resolvePublicAddress('public.example',aborter.signal,async()=>[
+    {address:'1.1.1.1',family:4},{address:'127.0.0.1',family:4},
+  ]))
+  const pinned=await resolvePublicAddress('public.example',aborter.signal,async()=>[{address:'1.1.1.1',family:4}])
+  const lookup=pinLookup('public.example',pinned)
+  lookup('public.example',{all:true},(error,value)=>{assert.equal(error,null);assert.deepEqual(value,[pinned])})
+  lookup('redirect.example',{},error=>assert.ok(error))
+  aborter.abort()
+  await assert.rejects(resolvePublicAddress('public.example',aborter.signal,async()=>{throw Error('must not resolve')}),/aborted/i)
+})
 
 test('same generic routes can serve a second approved provider and never retry directly on denial',async()=>{
   const base='https://provider.example/custom/v1'
@@ -176,10 +201,10 @@ test('the deployed Node handler accepts an HTTP request and returns a guarded JS
     assert.equal(response.headers.get('content-type'),'application/json; charset=utf-8')
     const forbidden=await fetch(origin+'/api/provider-relay/models',{headers:{
       'x-forwarded-proto':'http','Origin':origin,Authorization:'Bearer fixture',
-      'X-WebPaint-Provider':'https://121.0.0.1/v1',
+      'X-WebPaint-Provider':'https://127.0.0.1/v1',
     }})
     assert.equal(forbidden.status,403)
-    assert.equal(forbidden.headers.get('x-webpaint-relay'),'provider-not-allowed')
+    assert.equal(forbidden.headers.get('x-webpaint-relay'),'destination-not-public')
   }finally{
     await new Promise<void>(resolve=>server.close(()=>resolve()))
   }

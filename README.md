@@ -22,9 +22,9 @@ npm run dev
 3. 框选画布，点「选区识别」，确认服务商后发送。只会发送当前选区的截图和区域内已有的文字及坐标。
 4. 结果可以是普通文字、结构图或题卡。结构图可修改节点文字、复制节点和连线的 JSON，不会根据图形凭空编题。
 
-直连需要服务商允许浏览器跨域。同源转发时，请求经 WebPaint 发送，模型列表和识别使用同一路径。Vercel 部署默认开放百炼北京按量付费、OpenAI、OpenRouter、DeepSeek 和 Gemini 的兼容地址；实际识别仍需支持图片的模型。站点管理员可用 `WEBPAINT_RELAY_BASES`（逗号分隔的完整 HTTPS API Base URL）覆盖允许列表并重新部署，不必改代码。未获准的地址不会转发，本地测试转发请运行 `vercel dev`。
+直连需要服务商允许浏览器跨域。同源转发时，请求经 WebPaint 发送。转发只处理模型列表和选区识别，接受公网 HTTPS（默认端口 443），不访问内网、本机或跟随重定向。站点管理员需要限制服务商时，仍可设置 `WEBPAINT_RELAY_BASES` 为逗号分隔的 API Base URL。本地测试转发请运行 `vercel dev`。
 
-百炼按量版须使用 `https://dashscope.aliyuncs.com/compatible-mode/v1` 和对应的 API Key。Token Plan 和 Coding Plan 不可用于这一应用，WebPaint 不会自动切换计费方式。
+API 地址、Key 和模型须与服务商提供的配置匹配，WebPaint 不会自动切换计费方式。
 
 API Key 默认仅保存在当前浏览器标签页的会话中。「在此设备记住 API Key」会将它保存在浏览器本地。
 

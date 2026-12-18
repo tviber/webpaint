@@ -1,16 +1,15 @@
-import {assertSupportedCompatibleProvider,providerBase,RELAY_BODY_LIMIT,relayProviders} from '../src/lib/providers/providerEndpoints.js'
+import {providerBase,RELAY_BODY_LIMIT} from '../src/lib/providers/providerEndpoints.js'
+import {isPublicApiBase,NonPublicDestination,sendPublic} from './publicHttps.mjs'
 import {Readable} from 'node:stream'
 
 export function allowedRelayBases(config=process.env.WEBPAINT_RELAY_BASES){
+  if(config===undefined||config.trim()==='*')return null
   const approved=new Set()
-  for(const candidate of config===undefined?relayProviders.map(p=>p.base):config.split(/[,\s]+/)){
+  for(const candidate of config.split(/[,\s]+/)){
     if(!candidate.trim())continue
     try {
       const base=providerBase(candidate)
-      const {hostname,port}=new URL(base)
-      if(port||!hostname.includes('.')||/^\d+\.\d+\.\d+\.\d+$/.test(hostname)||/[:\[\]]|(?:\.|^)(?:localhost|local|internal)\.?$/i.test(hostname))continue
-      assertSupportedCompatibleProvider(base,'')
-      approved.add(base)
+      if(isPublicApiBase(base))approved.add(base)
     }catch{/* Invalid configuration never broadens the allowlist. */}
   }
   return approved
@@ -61,7 +60,8 @@ function recognitionPayload(body) {
     messages:[{role:'system',content:system.content},{role:'user',content}]})
 }
 
-export async function providerRelay(request,op,send=fetch,allowed=allowedRelayBases()) {
+export async function providerRelay(request,op,send=sendPublic,allowed=allowedRelayBases()) {
+  if(op!=='models'&&op!=='chat/completions')return fail(404,'此转发操作不存在。')
   const method=op==='models'?'GET':'POST', requestUrl=new URL(request.url)
   if(request.method!==method)return new Response(null,{status:405,headers:{...noCache,allow:method}})
   // Browsers' forbidden Sec-Fetch-Site header also covers GETs without Origin.
@@ -71,12 +71,14 @@ export async function providerRelay(request,op,send=fetch,allowed=allowedRelayBa
   const auth=request.headers.get('authorization')??''
   if(!/^Bearer [\x21-\x7E]{1,4096}$/.test(auth))return fail(401,'请填写服务商 API Key。')
   const base=request.headers.get('x-webpaint-provider')??''
-  if(!base||base.length>1000||!allowed.has(base)){
+  if(!isPublicApiBase(base)){
+    return Response.json({error:{message:'同源转发只支持公网 HTTPS 地址。'}},
+      {status:403,headers:{...noCache,'x-webpaint-relay':'destination-not-public'}})
+  }
+  if(allowed&&!allowed.has(base)){
     return Response.json({error:{message:'此服务商未加入本站转发允许列表。'}},
       {status:403,headers:{...noCache,'x-webpaint-relay':'provider-not-allowed'}})
   }
-  try{assertSupportedCompatibleProvider(base,auth.slice(7))}
-  catch(error){return fail(400,error.message)}
 
   const headers={Authorization:auth,Accept:'application/json'}
   let payload
@@ -106,6 +108,8 @@ export async function providerRelay(request,op,send=fetch,allowed=allowedRelayBa
       return fail(upstream.ok?502:upstream.status,'服务商未返回 JSON。')
     return new Response(output,{status:upstream.status,headers:noCache})
   }catch(error){
+    if(error instanceof NonPublicDestination)return Response.json({error:{message:'服务商域名指向受限网络。'}},
+      {status:403,headers:{...noCache,'x-webpaint-relay':'destination-not-public'}})
     if(timeout.aborted)return fail(504,'连接服务商超时，请重试。')
     return error instanceof LimitError?fail(502,'服务商返回的数据太大。'):fail(502,'无法连接服务商，请重试。')
   }

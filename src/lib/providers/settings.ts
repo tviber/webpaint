@@ -1,4 +1,4 @@
-import { assertSupportedCompatibleProvider, connectionMode, providerBase, requestProvider, type ConnectionMode } from './transport.ts'
+import { connectionMode, providerBase, requestProvider, type ConnectionMode } from './transport.ts'
 export { providerBase } from './transport.ts'
 
 export type ProviderModel = {id: string; enabled: boolean; vision: boolean; manual?: boolean; visionOverride?: boolean}
@@ -21,7 +21,6 @@ export function defaultVision(settings:ProviderState):VisionTarget|null {
   const model=provider?.models.find(m=>m.id===picked.modelId && m.vision && m.enabled)
   if(!provider||!model)return null
   try {
-    assertSupportedCompatibleProvider(provider.base,provider.token)
     const connection=connectionMode(provider)
     return {base:providerBase(provider.base),model:model.id,token:provider.token,providerName:provider.name,...(connection==='relay'||provider.connection?{connection}:{})}
   }catch{return null}

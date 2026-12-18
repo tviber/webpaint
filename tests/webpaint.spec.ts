@@ -708,12 +708,10 @@ test('model settings separate creation from choosing an existing provider, with 
   await add.click()
   await providerName.fill('百炼')
   await api.fill('https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1')
-  await expect(dialog.getByRole('button',{name:'保存服务商'})).toBeDisabled()
-  await dialog.getByRole('button',{name:'填写按量地址'}).click()
-  await expect(api).toHaveValue('https://dashscope.aliyuncs.com/compatible-mode/v1')
-  await expect(dialog.getByLabel('API Key',{exact:true})).toHaveValue('')
+  await dialog.getByLabel('API Key',{exact:true}).fill('sk-sp-test-only')
   await dialog.getByRole('button',{name:'保存服务商'}).click()
-  await expect(picker.getByRole('option')).toHaveText(['OpenAI','百炼按量'])
+  await expect(picker.getByRole('option')).toHaveText(['OpenAI','百炼'])
+  await expect(dialog.getByLabel('API Key',{exact:true})).toHaveValue('sk-sp-test-only')
   await picker.selectOption({label:'OpenAI'})
   await expect(api).toHaveValue('https://api.openai.com/v1')
   if(process.env.WEBPAINT_SHOTS)await dialog.screenshot({path:process.env.WEBPAINT_SHOTS+'/providers-filled.png'})
@@ -727,7 +725,7 @@ test('DashScope PAYG models and recognition use only same-origin routes',async({
   await page.addInitScript(()=>{
     localStorage.setItem('webpaint:providers:1',JSON.stringify({
       providers:[{id:'payg',name:'百炼按量',base:'https://dashscope.aliyuncs.com/compatible-mode/v1',
-        token:'sk-payg-fixture',remember:true,models:[{id:'qwen-vl-fixture',enabled:true,vision:true}]}],
+        token:'sk-payg-fixture',remember:true,connection:'relay',models:[{id:'qwen-vl-fixture',enabled:true,vision:true}]}],
       defaultModel:{providerId:'payg',modelId:'qwen-vl-fixture'},
     }))
   })

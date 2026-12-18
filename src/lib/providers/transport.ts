@@ -1,21 +1,16 @@
-import { assertSupportedCompatibleProvider, providerBase, RELAY_BODY_LIMIT, relayProviders } from './providerEndpoints.js'
-export { assertSupportedCompatibleProvider, providerBase, RELAY_BODY_LIMIT, isRestrictedAlibabaPlan, DASHSCOPE_PAYG_BASE, ALIBABA_PLAN_ERROR } from './providerEndpoints.js'
+import { providerBase, RELAY_BODY_LIMIT } from './providerEndpoints.js'
+export { providerBase, RELAY_BODY_LIMIT } from './providerEndpoints.js'
 
 export type CompatibleOperation='models'|'chat/completions'
 export type ConnectionMode='direct'|'relay'
 export type ProviderConnection={base:string;token:string;connection?:ConnectionMode}
 
-export function defaultConnection(base:string):ConnectionMode {
-  try{return relayProviders.some(p=>p.base===providerBase(base)&&p.suggested==='relay')?'relay':'direct'}
-  catch{return 'direct'}
-}
 export function connectionMode(connection:ProviderConnection):ConnectionMode {
-  return connection.connection??defaultConnection(connection.base)
+  return connection.connection??'direct'
 }
 
 export async function requestProvider(provider:ProviderConnection,op:CompatibleOperation,signal:AbortSignal,body?:string,send=fetch):Promise<Response>{
   const base=providerBase(provider.base),token=provider.token.trim()
-  assertSupportedCompatibleProvider(base,token)
   const relay=connectionMode(provider)==='relay'
   const headers:Record<string,string>={}
   let url=new URL(base+'/'+op)
@@ -39,6 +34,10 @@ export async function requestProvider(provider:ProviderConnection,op:CompatibleO
     throw Error(relay?'未能连接 WebPaint 同源转发，请检查网络。':'浏览器无法直连服务商。检查 API 地址，或在模型设置中选择「同源转发」。')
   }
   if(relay){
+    if(response.headers.get('x-webpaint-relay')==='destination-not-public'){
+      void response.body?.cancel().catch(()=>{})
+      throw Error('同源转发只支持公网 HTTPS 地址，不能访问本机或内网。')
+    }
     if(response.headers.get('x-webpaint-relay')==='provider-not-allowed'){
       void response.body?.cancel().catch(()=>{})
       throw Error('该服务商未加入此部署的转发允许列表。请用浏览器直连，或请站点管理员添加 API 地址。')

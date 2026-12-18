@@ -5,7 +5,7 @@
   import { Checkbox } from '@ui-sdk/svelte/checkbox'
   import { Input } from '@ui-sdk/svelte/input'
   import FieldSelect from '../ui/FieldSelect.svelte'
-  import { connectionMode, defaultConnection, DASHSCOPE_PAYG_BASE, isRestrictedAlibabaPlan, type ConnectionMode } from './transport'
+  import { connectionMode, type ConnectionMode } from './transport'
   import { defaultVision, deleteProvider, fetchModels, mergeModelList, modelId, providerBase, replaceProvider,
     type Provider, type ProviderModel, type ProviderState } from './settings'
 
@@ -21,14 +21,12 @@
   let options=$derived(settings.providers.map(p=>({value:p.id,label:p.name})))
   let name=$state(''), base=$state(''), token=$state(''), remember=$state(false)
   let connectionChoice=$state<ConnectionMode>()
-  let mode=$derived(connectionChoice??defaultConnection(base))
+  let mode=$derived(connectionChoice??'direct')
   const connectionOptions=[
     {value:'direct',label:'浏览器直连'},
     {value:'relay',label:'同源转发（经 WebPaint）'},
   ] as const
   let manual=$state(''), query=$state('')
-  let restricted=$derived(isRestrictedAlibabaPlan(base)||/^sk-sp-/i.test(token.trim()))
-  let chosenRestricted=$derived(!!chosen&&(isRestrictedAlibabaPlan(chosen.base)||/^sk-sp-/i.test(chosen.token)))
   let changedConnection=$derived(chosen?.base!==base.trim()||chosen?.token!==token.trim()||(chosen&&connectionMode(chosen)!==mode))
   let filter=$derived(chosen?.models.filter(m=>m.id.toLowerCase().includes(query.trim().toLowerCase()))??[])
   let busy=$state(false), warning=$state(''), status=$state(''), pendingDelete=$state(false)
@@ -68,18 +66,9 @@
     await tick()
     providerBar?.querySelector<HTMLButtonElement>('[data-add-provider]')?.focus()
   }
-  async function usePayg(){
-    if(chosen)await startAdd()
-    if(chosen)return
-    name='百炼按量';base=DASHSCOPE_PAYG_BASE;token='';remember=false;connectionChoice='relay'
-    await tick()
-    const field=connection?.elements.namedItem('provider-key')
-    if(field instanceof HTMLInputElement)field.focus()
-  }
   function save(e:SubmitEvent) {
     e.preventDefault()
     warning='';status=''
-    if(restricted)return
     if(!name.trim()){warning='请输入服务商名称。';return}
     try {
       const url=providerBase(base)
@@ -106,7 +95,7 @@
   }
   async function retrieve(){
     const p=chosen
-    if(!p||request||chosenRestricted)return
+    if(!p||request)return
     request=new AbortController()
     const current=request
     const timeout=setTimeout(()=>current.abort(),15_000)
@@ -137,7 +126,7 @@
     query=''
   }
   function setDefault(model:ProviderModel){
-    if(chosen&&!chosenRestricted&&model.vision&&model.enabled)onchange({...settings,defaultModel:{providerId:chosen.id,modelId:model.id}})
+    if(chosen&&model.vision&&model.enabled)onchange({...settings,defaultModel:{providerId:chosen.id,modelId:model.id}})
   }
   function remove(){
     if(!chosen)return
@@ -182,25 +171,19 @@
       <FieldSelect id={uid+'-connection'} label="连接方式" options={connectionOptions} stretch
         bind:value={() => mode, (value:ConnectionMode) => { connectionChoice=value; warning='';status='' }} />
     </div>
-    {#if restricted}
-      <div class="plan-warning" role="note">
-        <span>Token Plan 和 Coding Plan 不支持 WebPaint。按量版需使用对应的 API Key。</span>
-        <Button type="button" class="provider-button" onclick={usePayg} disabled={!!chosen&&settings.providers.length>=20}>填写按量地址</Button>
-      </div>
-    {/if}
     <div class="actions">
       <div class="check-line">
         <Checkbox class="provider-checkbox" aria-label="在此设备记住 API Key" bind:checked={remember}>
           {#if remember}<Check size={12} />{/if}
         </Checkbox><span>在此设备记住 API Key</span>
       </div>
-      <Button type="submit" class="provider-button primary" disabled={restricted}>保存服务商</Button>
+      <Button type="submit" class="provider-button primary">保存服务商</Button>
     </div>
   </form>
   {#if chosen}
     <div class="section-head">
       <h3>模型</h3>
-      <Button type="button" class="provider-button" onclick={retrieve} disabled={busy||changedConnection||chosenRestricted}><RefreshCw size={13} /> {busy?'获取中…':'获取模型'}</Button>
+      <Button type="button" class="provider-button" onclick={retrieve} disabled={busy||changedConnection}><RefreshCw size={13} /> {busy?'获取中…':'获取模型'}</Button>
     </div>
     <form class="inline" onsubmit={addModel}>
       <Input class="provider-input" bind:value={manual} aria-label="模型 ID" maxlength={240} placeholder="手动添加视觉模型 ID" />
@@ -226,7 +209,7 @@
               <Checkbox class="provider-checkbox" aria-label={model.id+' 支持图片'} checked={model.vision} onCheckedChange={checked=>patchModel(model.id,{vision:checked===true,visionOverride:true})}>
                 {#if model.vision}<Check size={12} />{/if}
               </Checkbox><span>图片</span>
-              <Button type="button" class="provider-button small" aria-label={isDefault ? model.id+' 是默认模型' : '设 '+model.id+' 为默认模型'} disabled={chosenRestricted||isDefault||!model.enabled||!model.vision} onclick={()=>setDefault(model)}>{isDefault?'默认':'设默认'}</Button>
+              <Button type="button" class="provider-button small" aria-label={isDefault ? model.id+' 是默认模型' : '设 '+model.id+' 为默认模型'} disabled={isDefault||!model.enabled||!model.vision} onclick={()=>setDefault(model)}>{isDefault?'默认':'设默认'}</Button>
             </div>
           </li>
         {:else}
@@ -279,7 +262,6 @@
   .model-name span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .model-actions { flex:none; font-size:12px; }
   .remove { justify-content:flex-end; }
-  .plan-warning { display:flex; flex-wrap:wrap; align-items:center; gap:6px; padding:8px; border-radius:var(--field-radius,5px); background:#fff7e9; color:#734b16; }
   p.warning { color:#a63340; }
   @media(max-width:470px){
     .row { grid-template-columns:1fr; }
