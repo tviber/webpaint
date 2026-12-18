@@ -1,58 +1,50 @@
 <script lang="ts">
-  import { onDestroy, tick, untrack } from 'svelte'
-  import { Check, Plus, RefreshCw } from '@lucide/svelte'
+  import { tick, untrack } from 'svelte'
+  import { Check, Plus, Search } from '@lucide/svelte'
   import { Button } from '@ui-sdk/svelte/button'
   import { Checkbox } from '@ui-sdk/svelte/checkbox'
   import { Input } from '@ui-sdk/svelte/input'
   import FieldSelect from '../ui/FieldSelect.svelte'
+  import ProviderModelList from './ProviderModelList.svelte'
   import { connectionMode, type ConnectionMode } from './transport'
-  import { defaultVision, deleteProvider, fetchModels, mergeModelList, modelId, providerBase, replaceProvider,
-    type Provider, type ProviderModel, type ProviderState } from './settings'
+  import { defaultVision, deleteProvider, providerBase, replaceProvider, type ProviderState } from './settings'
 
   let {settings,onchange}: {settings:ProviderState; onchange:(settings:ProviderState)=>boolean|void}=$props()
   const uid=$props.id()
-  const pickerId=uid+'-provider'
   let active=$state('')
   let adding=$state(false)
+  let query=$state('')
   let connection:HTMLFormElement
-  let providerBar:HTMLElement
+  let providerBar=$state<HTMLElement>()
   let chosen=$derived(adding?undefined:(settings.providers.find(p=>p.id===active)??settings.providers[0]))
   let target=$derived(defaultVision(settings))
-  let options=$derived(settings.providers.map(p=>({value:p.id,label:p.name})))
-  let name=$state(''), base=$state(''), token=$state(''), remember=$state(false)
-  let connectionChoice=$state<ConnectionMode>()
-  let mode=$derived(connectionChoice??'direct')
+  let visible=$derived(settings.providers.filter(p=>[p.name,p.base].some(v=>v.toLowerCase().includes(query.trim().toLowerCase()))))
+  let name=$state(''), base=$state(''), token=$state(''), remember=$state(false), mode=$state<ConnectionMode>('direct')
+  let warning=$state(''), status=$state(''), pendingDelete=$state(false)
+  let changedConnection=$derived(!!chosen&&(chosen.base!==base.trim()||chosen.token!==token.trim()||connectionMode(chosen)!==mode))
   const connectionOptions=[
     {value:'direct',label:'浏览器直连'},
     {value:'relay',label:'同源转发（经 WebPaint）'},
   ] as const
-  let manual=$state(''), query=$state('')
-  let changedConnection=$derived(chosen?.base!==base.trim()||chosen?.token!==token.trim()||(chosen&&connectionMode(chosen)!==mode))
-  let filter=$derived(chosen?.models.filter(m=>m.id.toLowerCase().includes(query.trim().toLowerCase()))??[])
-  let busy=$state(false), warning=$state(''), status=$state(''), pendingDelete=$state(false)
-  let request:AbortController|undefined
 
-  function cancelFetch(){
-    request?.abort()
-    request=undefined
-    busy=false
-  }
-  onDestroy(cancelFetch)
   let editingId=$derived(chosen?.id)
   let editingName=$derived(chosen?.name)
   let editingBase=$derived(chosen?.base)
   let editingToken=$derived(chosen?.token)
   let editingRemember=$derived(chosen?.remember)
-  let editingConnection=$derived(chosen?.connection)
+  let editingMode=$derived(chosen?connectionMode(chosen):'direct')
   $effect(()=>{
-    const args=[editingId,editingName,editingBase,editingToken,editingRemember,editingConnection] as const
+    const args=[editingId,editingName,editingBase,editingToken,editingRemember,editingMode] as const
     untrack(()=>syncConnection(...args))
   })
 
-  function syncConnection(id?:string,nextName?:string,nextBase?:string,nextToken?:string,nextRemember?:boolean,nextConnection?:ConnectionMode) {
-    cancelFetch()
-    pendingDelete=false;manual='';query=''
-    name=nextName??'';base=nextBase??'';token=nextToken??'';remember=nextRemember??false;connectionChoice=nextConnection
+  function syncConnection(_id?:string,nextName?:string,nextBase?:string,nextToken?:string,nextRemember?:boolean,nextMode:ConnectionMode='direct'){
+    pendingDelete=false
+    name=nextName??'';base=nextBase??'';token=nextToken??'';remember=nextRemember??false;mode=nextMode
+  }
+  function choose(id:string){
+    if(chosen?.id===id&&!adding)return
+    adding=false;active=id;status='';warning='';pendingDelete=false
   }
   async function startAdd(){
     if(settings.providers.length>=20)return
@@ -66,73 +58,36 @@
     await tick()
     providerBar?.querySelector<HTMLButtonElement>('[data-add-provider]')?.focus()
   }
-  function save(e:SubmitEvent) {
+  function save(e:SubmitEvent){
     e.preventDefault()
     warning='';status=''
     if(!name.trim()){warning='请输入服务商名称。';return}
-    try {
-      const url=providerBase(base)
-      const current=chosen
+    try{
+      const url=providerBase(base), current=chosen
       const id=current?.id??crypto.randomUUID()
-      const changed=!!current && current.base!==url
-      // Never forward the previous API Key to a new host. A second save can set the new key.
-      const provider={id,name:name.trim(),base:url,token:token.trim(),remember,connection:mode,models:current?.models??[]}
+      const changed=!!current&&current.base!==url
+      const provider={...current,id,name:name.trim(),base:url,token:token.trim(),remember,connection:mode,models:current?.models??[]}
       const stored=onchange(replaceProvider(settings,provider))
-      active=id
-      adding=false
+      active=id;adding=false
+      if(!current)query=''
       if(stored===false)warning='浏览器未保存设置，关闭页面后可能丢失。'
       else status=changed?'地址已更新，请重新填写 API Key 并添加模型。':'已保存服务商。'
-    } catch (error) {
+    }catch(error){
       warning=error instanceof TypeError?'请输入有效的 HTTPS 地址。':error instanceof Error?error.message:'未能保存服务商。'
     }
   }
-  function updateModels(models:ProviderModel[]){
-    if(!chosen)return
-    onchange(replaceProvider(settings,{...chosen,models}))
-  }
-  function patchModel(id:string,patch:Partial<ProviderModel>){
-    updateModels(chosen?.models.map(m=>m.id===id?{...m,...patch}:m)??[])
-  }
-  async function retrieve(){
-    const p=chosen
-    if(!p||request)return
-    request=new AbortController()
-    const current=request
-    const timeout=setTimeout(()=>current.abort(),15_000)
-    busy=true;warning='';status=''
-    try {
-      const models=await fetchModels(p.base,p.token,current.signal,fetch,p.connection)
-      if(request!==current||chosen?.id!==p.id||chosen.base!==p.base||chosen.token!==p.token||connectionMode(chosen)!==connectionMode(p))return
-      updateModels(mergeModelList(chosen.models,models))
-      status=models.length?'已获取 '+models.length+' 个模型。':'服务商没有返回模型。'
-    } catch(error){
-      if(request!==current)return
-      warning=current.signal.aborted?'获取模型超时。':error instanceof TypeError?'无法连接服务商。检查地址、网络及跨域设置。':error instanceof Error?error.message:'无法获取模型。'
-    } finally {
-      clearTimeout(timeout)
-      if(request===current){request=undefined;busy=false}
-    }
-  }
-  function addModel(e:SubmitEvent){
-    e.preventDefault()
-    warning='';status=''
-    if(!chosen)return
-    const id=modelId(manual)
-    if(!id){warning='请输入模型 ID，例如 gpt-4o-mini。';return}
-    if(chosen.models.some(m=>m.id===id)){warning='这个模型已在列表中。';return}
-    if(chosen.models.length>=1000){warning='模型列表已满。';return}
-    updateModels([...chosen.models,{id,enabled:true,vision:true,visionOverride:true,manual:true}].sort((a,b)=>a.id.localeCompare(b.id)))
-    manual=''
-    query=''
-  }
-  function setDefault(model:ProviderModel){
-    if(chosen&&model.vision&&model.enabled)onchange({...settings,defaultModel:{providerId:chosen.id,modelId:model.id}})
-  }
-  function remove(){
-    if(!chosen)return
-    if(!pendingDelete){pendingDelete=true;return}
-    onchange(deleteProvider(settings,chosen.id))
-    active=''
+  async function remove(){
+    if(!chosen||!pendingDelete)return
+    const old=chosen.id, index=settings.providers.findIndex(p=>p.id===old)
+    const next=deleteProvider(settings,old)
+    const stored=onchange(next)
+    active=next.providers[Math.min(index,next.providers.length-1)]?.id??''
+    query='';pendingDelete=false
+    if(stored===false)warning='浏览器未保存删除。'
+    else {warning='';status='已删除服务商。'}
+    await tick()
+    const focus=active?providerBar?.querySelector<HTMLButtonElement>('[aria-current="true"]'):providerBar?.querySelector<HTMLButtonElement>('[data-add-provider]')
+    focus?.focus()
   }
 </script>
 
@@ -141,131 +96,121 @@
     <span>默认视觉模型</span>
     <strong>{target ? target.providerName+' · '+target.model : '未设置'}</strong>
   </div>
-  <div class="provider-picker" bind:this={providerBar}>
-    {#if chosen}
-      <div class="provider-current">
-        {#if options.length>1}
-          <label class="switch-label" for={pickerId}>服务商</label>
-          <FieldSelect id={pickerId} label="服务商" {options} stretch
-            bind:value={() => chosen?.id??'', (value:string) => { active=value; status=''; warning='' }} />
-        {:else}
-          <div class="provider-name"><span class="switch-label">服务商</span><strong title={chosen.name}>{chosen.name}</strong></div>
+  <div class="provider-layout" class:has-providers={settings.providers.length>0}>
+    {#if settings.providers.length}
+      <nav class="provider-list" aria-label="已保存的服务商" bind:this={providerBar}>
+        <div class="list-heading">
+          <h3>服务商 <small>{settings.providers.length}</small></h3>
+          <Button type="button" class="provider-button add-provider" data-add-provider aria-label="添加服务商"
+            onclick={startAdd} disabled={adding||settings.providers.length>=20}><Plus size={14} aria-hidden="true"/> 新增</Button>
+        </div>
+        {#if settings.providers.length>1}
+          <div class="provider-search"><Search size={13} aria-hidden="true"/><Input class="provider-input" bind:value={query} aria-label="搜索服务商" placeholder="搜索服务商" /></div>
         {/if}
-      </div>
-      <Button type="button" data-add-provider class="provider-button add-provider" onclick={startAdd} disabled={settings.providers.length>=20}>
-        <Plus size={14} strokeWidth={1.8} aria-hidden="true"/> 添加服务商
-      </Button>
-    {:else}
-      <h3>添加服务商</h3>
-      {#if adding}<Button type="button" class="provider-button" onclick={cancelAdd}>取消添加</Button>{/if}
+        <ul aria-label="服务商列表">
+          {#each visible as p (p.id)}
+            <li>
+              <Button type="button" class="provider-entry" aria-label={p.name} aria-current={chosen?.id===p.id?'true':undefined} onclick={()=>choose(p.id)}>
+                <span class="provider-entry-name">{p.name}</span>
+                <span class="provider-entry-meta"><span>{new URL(p.base).host}</span><span>{p.models.length} 模型</span></span>
+              </Button>
+            </li>
+          {:else}
+            <li class="empty">没有匹配的服务商。</li>
+          {/each}
+        </ul>
+      </nav>
     {/if}
+
+    <div class="provider-detail">
+      <div class="detail-head">
+        <h3>{chosen?'连接设置':'添加服务商'}</h3>
+        {#if adding&&settings.providers.length}<Button type="button" class="provider-button" onclick={cancelAdd}>取消添加</Button>{/if}
+      </div>
+      <form class="connection" bind:this={connection} onsubmit={save}>
+        <div class="row">
+          <label><span>服务商名称</span><Input name="provider-name" class="provider-input" bind:value={name} maxlength={120} required placeholder="例如 OpenAI" /></label>
+          <label><span>API 地址</span><Input class="provider-input" bind:value={base} maxlength={1000} required placeholder="https://api.openai.com/v1" /></label>
+        </div>
+        <label><span>API Key</span><Input name="provider-key" class="provider-input" bind:value={token} maxlength={4096} type="password" placeholder="按服务商要求填写" autocomplete="off" /></label>
+        <div class="connect-mode">
+          <label for={uid+'-connection'}>连接方式</label>
+          <FieldSelect id={uid+'-connection'} label="连接方式" options={connectionOptions} stretch bind:value={mode} />
+        </div>
+        <div class="actions">
+          <label class="check-line">
+            <Checkbox class="provider-checkbox" aria-label="在此设备记住 API Key" bind:checked={remember}>
+              {#if remember}<Check size={12} />{/if}
+            </Checkbox><span>在此设备记住 API Key</span>
+          </label>
+          <Button type="submit" class="provider-button primary">保存服务商</Button>
+        </div>
+      </form>
+
+      {#if chosen}
+        {#key chosen.id}
+          <ProviderModelList provider={chosen} {settings} {changedConnection} {onchange} />
+        {/key}
+        <div class="provider-remove">
+          {#if pendingDelete}
+            <p>删除「{chosen.name}」及其 {chosen.models.length} 个模型？</p>
+            <Button type="button" class="provider-button" onclick={()=>pendingDelete=false}>取消</Button>
+            <Button type="button" class="provider-button danger" onclick={remove}>确认删除服务商</Button>
+          {:else}
+            <Button type="button" class="provider-button danger" onclick={()=>pendingDelete=true}>删除服务商</Button>
+          {/if}
+        </div>
+      {/if}
+      {#if warning}<p role="alert" class="warning">{warning}</p>{:else if status}<p role="status">{status}</p>{/if}
+    </div>
   </div>
-  <form class="connection" bind:this={connection} onsubmit={save}>
-    <div class="row">
-      <label><span>服务商名称</span><Input name="provider-name" class="provider-input" bind:value={name} maxlength={120} required placeholder="例如 OpenAI" /></label>
-      <label><span>API 地址</span><Input class="provider-input" bind:value={base} maxlength={1000} required placeholder="https://api.openai.com/v1" /></label>
-    </div>
-    <label><span>API Key</span><Input name="provider-key" class="provider-input" bind:value={token} maxlength={4096} type="password" placeholder="按服务商要求填写" autocomplete="off" /></label>
-    <div class="connect-mode">
-      <label for={uid+'-connection'}>连接方式</label>
-      <FieldSelect id={uid+'-connection'} label="连接方式" options={connectionOptions} stretch
-        bind:value={() => mode, (value:ConnectionMode) => { connectionChoice=value; warning='';status='' }} />
-    </div>
-    <div class="actions">
-      <div class="check-line">
-        <Checkbox class="provider-checkbox" aria-label="在此设备记住 API Key" bind:checked={remember}>
-          {#if remember}<Check size={12} />{/if}
-        </Checkbox><span>在此设备记住 API Key</span>
-      </div>
-      <Button type="submit" class="provider-button primary">保存服务商</Button>
-    </div>
-  </form>
-  {#if chosen}
-    <div class="section-head">
-      <h3>模型</h3>
-      <Button type="button" class="provider-button" onclick={retrieve} disabled={busy||changedConnection}><RefreshCw size={13} /> {busy?'获取中…':'获取模型'}</Button>
-    </div>
-    <form class="inline" onsubmit={addModel}>
-      <Input class="provider-input" bind:value={manual} aria-label="模型 ID" maxlength={240} placeholder="手动添加视觉模型 ID" />
-      <Button type="submit" class="provider-button" disabled={!manual.trim()}><Plus size={14} /> 添加</Button>
-    </form>
-    {#if chosen.models.length}
-      <div class="inline">
-        <Input class="provider-input" bind:value={query} aria-label="筛选模型" placeholder="筛选模型" />
-        <Button type="button" class="provider-button" onclick={()=>updateModels(chosen!.models.map(m=>({...m,enabled:true})))}>全选</Button>
-        <Button type="button" class="provider-button" onclick={()=>updateModels(chosen!.models.map(m=>({...m,enabled:false})))}>全不选</Button>
-      </div>
-      <ul class="models" aria-label="模型列表">
-        {#each filter as model (model.id)}
-          {@const isDefault = settings.defaultModel?.providerId===chosen.id && settings.defaultModel.modelId===model.id}
-          <li>
-            <div class="model-name">
-              <Checkbox class="provider-checkbox" aria-label={'启用 '+model.id} checked={model.enabled} onCheckedChange={checked=>patchModel(model.id,{enabled:checked===true})}>
-                {#if model.enabled}<Check size={12} />{/if}
-              </Checkbox>
-              <span title={model.id}>{model.id}</span>
-            </div>
-            <div class="model-actions">
-              <Checkbox class="provider-checkbox" aria-label={model.id+' 支持图片'} checked={model.vision} onCheckedChange={checked=>patchModel(model.id,{vision:checked===true,visionOverride:true})}>
-                {#if model.vision}<Check size={12} />{/if}
-              </Checkbox><span>图片</span>
-              <Button type="button" class="provider-button small" aria-label={isDefault ? model.id+' 是默认模型' : '设 '+model.id+' 为默认模型'} disabled={isDefault||!model.enabled||!model.vision} onclick={()=>setDefault(model)}>{isDefault?'默认':'设默认'}</Button>
-            </div>
-          </li>
-        {:else}
-          <li class="empty">未找到匹配的模型。</li>
-        {/each}
-      </ul>
-    {/if}
-    <div class="remove">
-      {#if pendingDelete}<Button type="button" class="provider-button" onclick={()=>pendingDelete=false}>取消</Button>{/if}
-      <Button type="button" class="provider-button" onclick={remove}>{pendingDelete?'确认移除':'移除服务商'}</Button>
-    </div>
-  {/if}
-  {#if warning}<p role="alert" class="warning">{warning}</p>{:else if status}<p role="status">{status}</p>{/if}
 </section>
 
 <style>
   .providers { display:grid; gap:12px; min-width:0; color:var(--ink,#182334); font-size:13px; }
-  .summary { display:flex; flex-wrap:wrap; align-items:baseline; gap:5px 12px; padding:8px 10px; border-radius:6px; background:var(--hover,#f3f6fa); }
-  .summary span, label span, .model-actions span, p, .empty { color:var(--muted,#526175); }
+  .summary { display:flex; flex-wrap:wrap; align-items:baseline; gap:5px 12px; padding:8px 10px; border-radius:var(--field-radius,5px); background:var(--hover,#f3f6fa); }
+  .summary span, label span, .provider-entry-meta, small, p, .empty { color:var(--muted,#526175); }
   .summary strong { overflow-wrap:anywhere; font-weight:600; }
-  .provider-picker { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:center; gap:8px; }
-  .provider-current { display:grid; grid-template-columns:auto minmax(0,1fr); align-items:center; gap:8px; min-width:0; }
-  .provider-name { grid-column:1/-1; min-width:0; display:flex; align-items:baseline; gap:8px; }
-  .provider-name strong { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-weight:600; }
-  .switch-label { color:var(--muted,#526175); font-size:12px; }
-  .provider-picker :global(.add-provider) { color:var(--blue,#3158da); }
-  .connection { display:grid; gap:10px; }
+  .provider-layout { display:grid; min-width:0; gap:14px; }
+  .has-providers { grid-template-columns:minmax(164px,.48fr) minmax(0,1fr); }
+  .provider-list { min-width:0; display:grid; gap:8px; align-content:start; border-right:1px solid var(--line); padding-right:12px; }
+  .list-heading,.detail-head,.actions { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:6px; min-height:var(--field-height,32px); }
+  h3,p { margin:0; font-size:inherit; }
+  .list-heading small { font-weight:500; margin-left:2px; }
+  .provider-search { position:relative; color:var(--muted); }
+  .provider-search :global(svg) { position:absolute; left:8px; top:50%; transform:translateY(-50%); pointer-events:none; }
+  .providers .provider-search :global(.provider-input) { padding-left:26px; }
+  .provider-list ul { list-style:none; min-width:0; margin:0; padding:2px; display:grid; gap:3px; max-height:22rem; overflow:auto; }
+  .provider-list :global(.provider-entry) { display:grid; text-align:left; gap:3px; background:transparent; border:0; padding:6px 8px; width:100%; min-width:0; border-radius:var(--field-radius,5px); color:var(--ink); }
+  .provider-list :global(.provider-entry:hover) { background:var(--hover); }
+  .provider-list :global(.provider-entry[aria-current="true"]) { color:#2449ac; background:var(--tint); }
+  .provider-entry-name { display:block; font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .provider-entry-meta { font-size:11px; display:flex; justify-content:space-between; gap:6px; min-width:0; white-space:nowrap; }
+  .provider-entry-meta span:first-child { overflow:hidden; text-overflow:ellipsis; min-width:0; }
+  .empty { padding:7px; }
+  .provider-detail,.connection { display:grid; gap:10px; align-content:start; min-width:0; }
   .connect-mode { display:grid; grid-template-columns:auto minmax(0,1fr); align-items:center; gap:8px; }
   .connect-mode label { color:var(--muted,#526175); font-size:12px; }
   .row { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1.55fr); gap:8px; }
   label { display:grid; gap:3px; min-width:0; }
+  .check-line,.provider-remove { display:flex; align-items:center; flex-wrap:wrap; gap:6px; }
+  .provider-remove { justify-content:flex-end; border-top:1px solid var(--line); padding-top:10px; }
+  .provider-remove p { margin-right:auto; overflow-wrap:anywhere; min-width:0; }
   .providers :global(.provider-input) { min-width:0; width:100%; height:var(--field-height,32px); box-sizing:border-box; padding:5px 8px; border:1px solid var(--line,#dce3ec); border-radius:var(--field-radius,5px); background:var(--paper,#fff); color:var(--ink,#182334); font:inherit; }
-  .providers :global(.provider-input:focus) { border-color:var(--focus,#376fb3); outline:1px solid transparent; outline-offset:0; }
+  .providers :global(.provider-input:focus) { border-color:var(--focus,#376fb3); outline:1px solid transparent; outline-offset:0; box-shadow:none; }
   .providers :global(.provider-button) { display:inline-flex; align-items:center; justify-content:center; gap:5px; min-height:var(--field-height,32px); white-space:nowrap; font-size:12px; border:1px solid var(--line,#dce3ec); padding:4px 8px; border-radius:var(--field-radius,5px); background:var(--paper,#fff); color:var(--ink,#182334); }
   .providers :global(.provider-button:not(:disabled):hover) { background:var(--hover,#f3f6fa); }
   .providers :global(.provider-button.primary) { background:var(--blue,#3158da); color:white; border-color:transparent; }
   .providers :global(.provider-button.primary:not(:disabled):hover) { filter:brightness(.95); background:var(--blue,#3158da); }
   .providers :global(.provider-button:disabled) { opacity:.55; }
-  .providers :global(.provider-button.small) { min-height:25px; padding:3px 5px; }
+  .providers :global(.provider-button.small) { min-height:27px; padding:3px 5px; }
+  .providers :global(.provider-button.danger) { color:#96333e; }
   .providers :global(.provider-checkbox) { display:inline-grid; place-items:center; width:15px; height:15px; flex:none; padding:0; border:1px solid var(--focus,#376fb3); border-radius:3px; background:var(--paper,#fff); color:var(--blue,#3158da); }
-  .section-head,.actions { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px; }
-  .section-head { border-top:1px solid var(--line,#dce3ec); padding-top:8px; }
-  h3,p { margin:0; font-size:inherit; }
-  .inline { display:flex; align-items:center; gap:6px; min-width:0; }
-  .models { list-style:none; margin:0; padding:0; max-height:14rem; overflow:auto; border:1px solid var(--line,#dce3ec); border-radius:6px; }
-  li { display:flex; min-width:0; justify-content:space-between; gap:6px; padding:5px 7px; }
-  li+li { border-top:1px solid var(--line,#dce3ec); }
-  .model-name,.model-actions,.check-line,.remove { display:flex; align-items:center; gap:5px; }
-  .model-name { min-width:0; }
-  .model-name span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-  .model-actions { flex:none; font-size:12px; }
-  .remove { justify-content:flex-end; }
   p.warning { color:#a63340; }
-  @media(max-width:470px){
-    .row { grid-template-columns:1fr; }
-    .provider-current { grid-template-columns:minmax(0,1fr); gap:3px; }
-    .provider-picker { align-items:end; }
+  @media(max-width:590px){
+    .has-providers { grid-template-columns:minmax(0,1fr); gap:10px; }
+    .provider-list { border-right:0; border-bottom:1px solid var(--line); padding:0 0 8px; gap:5px; }
+    .provider-list ul { max-height:8.5rem; }
   }
+  @media(max-width:470px){.row { grid-template-columns:1fr; }}
 </style>

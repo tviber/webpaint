@@ -98,7 +98,7 @@ img,svg{display:block}
   }
 }
 
-.provider-dialog{width:min(560px,calc(100% - 24px));max-height:calc(100dvh - 32px);overflow:auto}
+.provider-dialog{width:min(760px,calc(100% - 24px));max-height:calc(100dvh - 32px);overflow:auto}
 .icon-action{width:34px;padding:0;border:0;position:relative}
 .icon-action:focus{outline:0 solid transparent;box-shadow:none}
 .icon-action:focus-visible{background:var(--tint);color:var(--blue)}

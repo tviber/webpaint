@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import {test} from 'node:test'
-import {defaultVision, emptyProviders, fetchModels, mergeModelList, providerBase,
+import {addProviderModel, mergeProviderCatalog, removeProviderModel, renameProviderModel, defaultVision, emptyProviders, fetchModels, mergeModelList, providerBase,
   readProviders, replaceProvider, writeProviders, type Provider} from './settings.ts'
 
 const provider:Provider={
@@ -55,6 +55,11 @@ test('unremembered secrets are session-bound and rejected on local-state endpoin
     writeProviders(settings)
     assert.ok(!JSON.stringify([...local.values()]).includes('test-secret'))
     assert.equal(defaultVision(readProviders())?.token,'test-secret')
+    const hidden=removeProviderModel(settings,provider.id,'vision')
+    writeProviders(hidden)
+    assert.deepEqual(readProviders().providers[0]?.excludedModels,['vision'])
+    assert.deepEqual(mergeProviderCatalog(readProviders(),provider.id,provider.models).providers[0]?.models,[])
+    writeProviders(settings)
     const key=[...local.keys()][0]!
     local.set(key,local.get(key)!.replace(provider.base,'https://evil.example/v1'))
     assert.equal(defaultVision(readProviders())?.token,'')
@@ -67,4 +72,42 @@ test('unremembered secrets are session-bound and rejected on local-state endpoin
     if(savedSession)Object.defineProperty(globalThis,'sessionStorage',savedSession)
     else Reflect.deleteProperty(globalThis,'sessionStorage')
   }
+})
+
+
+test('model edits transfer eligible defaults and retain preference overrides across refreshes',()=>{
+  const created=addProviderModel(settings,provider.id,'  alias  ')
+  assert.deepEqual(created.providers[0].models.map(m=>m.id),['alias','vision'])
+  assert.equal(created.providers[0].models[0].vision,true)
+  assert.throws(()=>addProviderModel(created,provider.id,'alias'),/已在列表/)
+  assert.throws(()=>renameProviderModel(created,provider.id,'vision','two words'),/不能包含空格/)
+  assert.throws(()=>renameProviderModel(created,provider.id,'vision','alias'),/已在列表/)
+  const renamed=renameProviderModel(created,provider.id,'vision','new-id')
+  assert.equal(defaultVision(renamed)?.model,'new-id')
+  assert.deepEqual(renamed.providers[0].excludedModels,['vision'])
+  const fresh=mergeProviderCatalog(renamed,provider.id,[
+    {id:'vision',enabled:false,vision:true},
+    {id:'new-id',enabled:false,vision:false},
+    {id:'another',enabled:false,vision:false},
+  ])
+  assert.deepEqual(fresh.providers[0].models.map(m=>m.id),['alias','another','new-id'])
+  assert.equal(defaultVision(fresh)?.model,'new-id')
+  assert.deepEqual(settings.providers[0].models.map(m=>m.id),['vision'])
+})
+
+test('removing a default excludes only that model and allows explicit re-add',()=>{
+  const removed=removeProviderModel(settings,provider.id,'vision')
+  assert.equal(defaultVision(removed),null)
+  assert.equal(removed.defaultModel,null)
+  assert.deepEqual(removed.providers[0].excludedModels,['vision'])
+  const unmodified=removeProviderModel(removed,provider.id,'unknown')
+  assert.equal(unmodified,removed)
+  const recovered=addProviderModel(removed,provider.id,'vision')
+  assert.deepEqual(recovered.providers[0].excludedModels,[])
+  assert.deepEqual(recovered.providers[0].models,[{id:'vision',enabled:true,vision:true,manual:true,visionOverride:true}])
+  assert.equal(defaultVision(recovered),null)
+  const switched=replaceProvider(removed,{...removed.providers[0],base:'https://somewhere-else.example/v1'})
+  assert.deepEqual(switched.providers[0].excludedModels,[])
+  assert.equal(switched.providers[0].token,'')
+  assert.deepEqual(mergeProviderCatalog(switched,provider.id,provider.models).providers[0].models,provider.models)
 })

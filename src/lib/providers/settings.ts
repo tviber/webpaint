@@ -2,11 +2,11 @@ import { connectionMode, providerBase, requestProvider, type ConnectionMode } fr
 export { providerBase } from './transport.ts'
 
 export type ProviderModel = {id: string; enabled: boolean; vision: boolean; manual?: boolean; visionOverride?: boolean}
-export type Provider = {id: string; name: string; base: string; token: string; remember: boolean; connection?: ConnectionMode; models: ProviderModel[]}
+export type Provider = {id: string; name: string; base: string; token: string; remember: boolean; connection?: ConnectionMode; models: ProviderModel[]; excludedModels?: string[]}
 export type ProviderState = {providers: Provider[]; defaultModel: {providerId: string; modelId: string} | null}
 export type VisionTarget = {base: string; model: string; token: string; providerName: string; connection?:ConnectionMode}
 
-const KEY='webpaint:providers:1', MAX_MODELS=1000, MAX_PROVIDERS=20
+const KEY='webpaint:providers:1', MAX_MODELS=1000, MAX_PROVIDERS=20, MAX_EXCLUSIONS=4000
 const object=(v:unknown)=>v && typeof v==='object' && !Array.isArray(v) ? v as Record<string,unknown> : {}
 const str=(v:unknown,max:number)=>typeof v==='string' ? v.trim().slice(0,max) : ''
 export const emptyProviders=():ProviderState=>({providers:[],defaultModel:null})
@@ -28,12 +28,71 @@ export function defaultVision(settings:ProviderState):VisionTarget|null {
 export function replaceProvider(settings:ProviderState,provider:Provider):ProviderState {
   const exists=settings.providers.find(p=>p.id===provider.id)
   const base=providerBase(provider.base)
-  const next=exists&&exists.base!==base ? {...provider,base,token:'',remember:false,models:[]} : {...provider,base}
+  const next=exists&&exists.base!==base
+    ? {...provider,base,token:'',remember:false,models:[],excludedModels:[]}
+    : {...provider,base,excludedModels:provider.excludedModels??exists?.excludedModels}
   const updated={...settings,providers:exists?settings.providers.map(p=>p.id===next.id?next:p):[...settings.providers,next]}
   return defaultVision(updated)?updated:{...updated,defaultModel:null}
 }
 export function deleteProvider(settings:ProviderState,id:string):ProviderState {
   return {providers:settings.providers.filter(p=>p.id!==id),defaultModel:settings.defaultModel?.providerId===id?null:settings.defaultModel}
+}
+
+function getProvider(settings:ProviderState,providerId:string):Provider {
+  const provider=settings.providers.find(p=>p.id===providerId)
+  if(!provider)throw Error('服务商已不存在。')
+  return provider
+}
+function requiredModelId(value:string):string {
+  const id=modelId(value)
+  if(!id)throw Error('请输入有效的模型 ID，不能包含空格或控制字符。')
+  return id
+}
+function sortedModels(models:ProviderModel[]):ProviderModel[] {
+  return models.sort((a,b)=>a.id.localeCompare(b.id))
+}
+function excludedAfterChange(provider:Provider,removed:string,added?:string):string[] {
+  const exclusions=new Set(provider.excludedModels)
+  if(added)exclusions.delete(added)
+  exclusions.add(removed)
+  if(exclusions.size>MAX_EXCLUSIONS)throw Error('已移除的模型记录太多，无法再添加。')
+  return [...exclusions].sort()
+}
+export function addProviderModel(settings:ProviderState,providerId:string,value:string):ProviderState {
+  const provider=getProvider(settings,providerId), id=requiredModelId(value)
+  if(provider.models.some(m=>m.id===id))throw Error('这个模型 ID 已在列表中。')
+  if(provider.models.length>=MAX_MODELS)throw Error('模型列表已满。')
+  const model={id,enabled:true,vision:true,visionOverride:true,manual:true}
+  return replaceProvider(settings,{...provider,models:sortedModels([...provider.models,model]),
+    excludedModels:provider.excludedModels?.filter(excluded=>excluded!==id)})
+}
+export function renameProviderModel(settings:ProviderState,providerId:string,oldId:string,value:string):ProviderState {
+  const provider=getProvider(settings,providerId), id=requiredModelId(value)
+  const model=provider.models.find(m=>m.id===oldId)
+  if(!model)throw Error('模型已不存在。')
+  if(id===oldId)return settings
+  if(provider.models.some(m=>m.id===id))throw Error('这个模型 ID 已在列表中。')
+  const current=settings.defaultModel
+  const next=current?.providerId===providerId&&current.modelId===oldId
+    ? {...settings,defaultModel:{providerId,modelId:id}} : settings
+  const models=sortedModels(provider.models.map(m=>m.id===oldId ? {...m,id,manual:true,visionOverride:true} : m))
+  return replaceProvider(next,{...provider,models,excludedModels:excludedAfterChange(provider,oldId,id)})
+}
+export function removeProviderModel(settings:ProviderState,providerId:string,id:string):ProviderState {
+  const provider=settings.providers.find(p=>p.id===providerId)
+  if(!provider||!provider.models.some(m=>m.id===id))return settings
+  return replaceProvider(settings,{...provider,models:provider.models.filter(m=>m.id!==id),
+    excludedModels:excludedAfterChange(provider,id)})
+}
+export function mergeProviderCatalog(settings:ProviderState,providerId:string,fetched:ProviderModel[]):ProviderState {
+  const provider=settings.providers.find(p=>p.id===providerId)
+  if(!provider)return settings
+  const ignored=new Set(provider.excludedModels)
+  const catalog=fetched.flatMap(model=>{
+    const id=modelId(model.id)
+    return !id||ignored.has(id)?[]:[{...model,id}]
+  })
+  return replaceProvider(settings,{...provider,models:mergeModelList(provider.models,catalog)})
 }
 
 function sanitized(raw:unknown):ProviderState {
@@ -53,7 +112,10 @@ function sanitized(raw:unknown):ProviderState {
       ids.add(mId)
       models.push({id:mId,enabled:m.enabled===true,vision:m.vision===true,manual:m.manual===true,visionOverride:m.visionOverride===true})
     }
-    result.providers.push({id,name,base,token:entry.remember===true?str(entry.token,4096):'',remember:entry.remember===true,models,
+    const excludedModels=Array.isArray(entry.excludedModels)
+      ? [...new Set(entry.excludedModels.slice(0,MAX_EXCLUSIONS).map(modelId).filter(id=>id&&!ids.has(id)))].sort()
+      : undefined
+    result.providers.push({id,name,base,token:entry.remember===true?str(entry.token,4096):'',remember:entry.remember===true,models:sortedModels(models),...(excludedModels?.length?{excludedModels}:{}),
       ...(entry.connection==='relay'||entry.connection==='direct'?{connection:entry.connection}:{})})
   }
   const d=object(defaultModel)
