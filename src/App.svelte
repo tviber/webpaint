@@ -2,10 +2,9 @@
   import { Button } from '@ui-sdk/svelte/button'
   import { Toolbar, ToolbarButton, ToolbarGroup } from '@ui-sdk/svelte/toolbar'
   import { Dialog, DialogBackdrop, DialogClose, DialogContent, DialogDescription, DialogTitle } from '@ui-sdk/svelte/dialog'
-  import { ArrowDownToLine, ArrowRight, BookOpen, Brush, Check, ChevronDown, Clipboard, Crop, Eraser, FileImage, FilePlus, FlipHorizontal2, FlipVertical2, FolderOpen, Hand, Image, Minus, PaintBucket, Pencil, Pipette, Plus, Redo2, RotateCcw, RotateCw, ScanLine, Scissors, Square, SquareDashed, Triangle, Type, Undo2, Circle, ZoomIn, Copy, Settings2, Sparkles, X } from '@lucide/svelte'
+  import { ArrowDownToLine, ArrowRight, BookOpen, Brush, Check, ChevronDown, Clipboard, Crop, Eraser, FileImage, FilePlus, FlipHorizontal2, FlipVertical2, FolderOpen, Hand, Image, Minus, PaintBucket, Pencil, Pipette, Plus, Redo2, RotateCcw, RotateCw, ScanLine, Scissors, Square, SquareDashed, Triangle, Type, Undo2, Circle, ZoomIn, Copy, Settings2, X } from '@lucide/svelte'
   import PaintCanvas from './lib/paint/PaintCanvas.svelte'
   import Formalize from './lib/formalize/Formalize.svelte'
-  import DrawingAssistant from './lib/drawing/DrawingAssistant.svelte'
   import FieldSelect from './lib/ui/FieldSelect.svelte'
   import ProviderSettings from './lib/providers/ProviderSettings.svelte'
   import { defaultVision, readProviders, writeProviders, type ProviderState } from './lib/providers/settings'
@@ -60,13 +59,13 @@
   let filled = $state(prefs.filled===true)
   let zoom = $state(savedZoom ?? 1)
   let fileInput: HTMLInputElement
+  let drawingInput: HTMLInputElement
   let fileLabel = $state(typeof prefs.fileLabel==='string' ? prefs.fileLabel.slice(0,180) : '未命名')
   let importOnCanvas = false
   let dirty = $state(prefs.dirty===true)
   let notice = $state('')
   let noticeTimer: ReturnType<typeof setTimeout>
   let side = $state(false)
-  let drawingOpen = $state(false)
   let suggestSelection = $state(false)
   let source = $state('')
   let sourceText = $state('')
@@ -74,7 +73,6 @@
   let providerSettings=$state(readProviders())
   let vision=$derived(defaultVision(providerSettings))
   let providerDialog=$state(false)
-  let drawingModel=$state('')
 
   function saveProviders(next:ProviderState){
     providerSettings=next
@@ -132,6 +130,28 @@
       notify(layer ? '已插入图片' : '已打开图片')
     } catch { notify('无法打开这张图片，请使用 PNG、JPEG、WebP 或 BMP。') }
   }
+  async function importDrawing(file:File) {
+    try {
+      if (!paint || !await paint.importDrawingFile(file)) return
+      tool = 'select'
+      suggestSelection = false
+      notify('已导入绘图，可拖动选区调整位置。')
+    } catch (error) {
+      notify(error instanceof Error ? error.message : '无法导入绘图 JSON。')
+    }
+  }
+  function dragCanvas(event:DragEvent) {
+    if (event.dataTransfer?.types.includes('Files')) event.preventDefault()
+  }
+  function dropCanvas(event:DragEvent) {
+    const transfer=event.dataTransfer
+    if(!transfer?.files.length)return
+    event.preventDefault()
+    if (transfer.files.length!==1) { notify('一次只能导入一个文件。'); return }
+    const file=transfer.files[0]
+    if (/\.json$/i.test(file.name)||file.type==='application/json') void importDrawing(file)
+    else void importBlob(file,true)
+  }
   async function insertDiagram(image: Blob) {
     if (!paint) throw new Error('画布尚未就绪。')
     if (!(await paint.insertDiagram(image))) throw new Error('画布已更换，未插入图片。')
@@ -139,19 +159,27 @@
     requestAnimationFrame(fit)
     notify('已插入图片，原图保留在左侧。')
   }
+  function download(url:string,filename:string) {
+    const link=document.createElement('a')
+    link.href=url
+    link.download=filename
+    link.click()
+    notify('已下载 '+filename)
+  }
   async function exportFile(type = 'image/png') {
     try {
       const blob = await paint?.exportImage(type)
       if (!blob) return
       const href = URL.createObjectURL(blob)
-      const a = document.createElement('a')
-      a.href = href
-      a.download = (fileLabel || 'WebPaint') + '.' + ({'image/png':'png','image/jpeg':'jpg','image/webp':'webp'}[blob.type] ?? 'png')
-      a.click()
+      const name=(fileLabel || 'WebPaint')+'.'+({'image/png':'png','image/jpeg':'jpg','image/webp':'webp'}[blob.type]??'png')
+      download(href,name)
       setTimeout(() => URL.revokeObjectURL(href), 2000)
       dirty = false
-      notify('已下载 ' + a.download)
     } catch (error) { notify(error instanceof Error && error.message ? error.message : '导出失败，请重试。') }
+  }
+  function exportSelection() {
+    const image=paint?.selectionPNG()
+    if(image)download(image,(fileLabel||'WebPaint')+'-选区.png')
   }
   function startFormalize() {
     if (!info.selection) {
@@ -168,13 +196,11 @@
     sourceText=notes.map(note=>note.text).join('\n')
     sourceEvidence={width,height,notes}
     suggestSelection = false
-    drawingOpen = false
     side = true
     panelVersion++
     requestAnimationFrame(() => { if ((document.querySelector('.surface')?.clientWidth ?? Infinity) < info.width*zoom+38) fit() })
   }
-  function toggleDrawing() { side = false; suggestSelection = false; drawingOpen = !drawingOpen }
-  function openCards() { drawingOpen = false; source = ''; sourceText = ''; sourceEvidence=undefined; side = true; panelVersion++ }
+  function openCards() { source = ''; sourceText = ''; sourceEvidence=undefined; side = true; panelVersion++ }
   function demo() {
     if (dirty && !confirm('用示例替换当前画布？未导出的内容将丢失。')) return
     paint?.loadExample()
@@ -238,7 +264,6 @@
     if (e.altKey) return
     if (key === 'escape') {
       if (side) side = false
-      else if (drawingOpen) drawingOpen = false
       else { paint?.clearSelection(); suggestSelection = false }
     }
     if ((key === 'delete' || key === 'backspace') && info.selection && !side) { e.preventDefault(); paint?.deleteSelection() }
@@ -269,6 +294,8 @@
 
 <svelte:window onkeydown={keyboard} onpaste={onPaste} />
 <input class="sr-only" aria-label="打开本地图片文件" type="file" accept="image/png,image/jpeg,image/webp,image/bmp,image/gif" bind:this={fileInput} onchange={() => { const chosen = fileInput.files?.[0]; if (chosen) void importBlob(chosen, importOnCanvas); fileInput.value = '' }} />
+<input class="sr-only" aria-label="打开本地绘图 JSON" type="file" accept=".json,application/json" bind:this={drawingInput}
+  onchange={() => { const chosen=drawingInput.files?.[0]; if(chosen)void importDrawing(chosen); drawingInput.value='' }} />
 
 <div class="app" inert={!info.ready} aria-busy={!info.ready}>
   <header class="topbar">
@@ -284,9 +311,11 @@
         <div class="menu-body" onclick={dismissMenu} role="presentation">
           <Button onclick={() => openImageDialog('new')}><FilePlus size={16}/> 新建</Button>
           <Button onclick={() => openFile()}><FolderOpen size={16}/> 打开图片 <small>Ctrl O</small></Button>
-          <Button onclick={() => openFile(true)}><Image size={16}/> 插入到画布</Button>
+          <Button onclick={() => openFile(true)}><Image size={16}/> 插入图片到画布</Button>
+          <Button onclick={() => drawingInput.click()}>导入绘图 JSON</Button>
           <hr />
           <Button onclick={() => exportFile('image/png')}><ArrowDownToLine size={16}/> 下载 PNG</Button>
+          <Button disabled={!info.selection} onclick={exportSelection}>下载选区 PNG</Button>
           <Button onclick={() => exportFile('image/jpeg')}>下载 JPEG</Button>
           <Button onclick={() => exportFile('image/webp')}>下载 WebP</Button>
         </div>
@@ -305,7 +334,6 @@
       </details>
       <Button class="plain action-library" aria-label="卡片" onclick={openCards} title="卡片"><BookOpen size={17}/><span>卡片</span></Button>
       <Button class="plain icon-action" aria-label="打开模型设置" title="模型设置" onclick={() => providerDialog=true}><Settings2 size={17}/></Button>
-      <Button class="plain drawing-button" aria-label="帮我画" title="帮我画" aria-expanded={drawingOpen} onclick={toggleDrawing}><Sparkles size={16}/><span>帮我画</span></Button>
       <Button class="primary formalize-button" onclick={startFormalize}><ScanLine size={17}/><span>选区识别</span></Button>
     </nav>
   </header>
@@ -358,8 +386,8 @@
     </ToolbarGroup>
   </Toolbar>
 
-  <main class="editor-shell" class:with-panel={side || drawingOpen}>
-    <div class="surface" aria-label="绘图工作区">
+  <main class="editor-shell" class:with-panel={side}>
+    <div class="surface" role="region" aria-label="绘图工作区" ondragover={dragCanvas} ondrop={dropCanvas}>
       {#if suggestSelection && !info.selection}<div class="selection-guide"><SquareDashed size={17}/> 拖动框选文字和图形。 <Button aria-label="关闭提示" class="icon" onclick={() => suggestSelection=false}><X size={15}/></Button></div>{/if}
       <div class="canvas-holder">
         <PaintCanvas bind:this={paint} {tool} {foreground} {background} {size} {filled} {zoom} onchange={modified} onpick={setColor} onerror={notify} onpaste={() => tool='select'} />
@@ -370,11 +398,6 @@
         {#key panelVersion}
           <Formalize image={source} {sourceText} evidence={sourceEvidence} provider={vision} onsettings={() => providerDialog=true} onclose={() => side=false} oninsert={insertDiagram} />
         {/key}
-      </aside>
-    {:else if drawingOpen}
-      <aside class="panel" aria-label="帮我画工作区">
-        <DrawingAssistant {paint} providers={providerSettings} bind:modelChoice={drawingModel} revision={info.revision} selection={info.selection}
-          color={foreground} width={size} onsettings={() => providerDialog=true} onclose={() => drawingOpen=false} />
       </aside>
     {/if}
   </main>

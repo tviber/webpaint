@@ -26,7 +26,7 @@ function tiles(rect:Rect){
   return count(rect.x,rect.width)*count(rect.y,rect.height)
 }
 
-export function prepareDrawing(commands:DrawCommand[],scope:Rect,measure:CanvasRenderingContext2D):PreparedDrawing|null{
+export function prepareDrawing(commands:DrawCommand[],scope:Rect,measure:CanvasRenderingContext2D,maxTouches=MAX_TOUCHES):PreparedDrawing|null{
   if(!Array.isArray(commands)||commands.length<1||commands.length>MAX_COMMANDS||!validDrawingRect(scope))return null
   const clonedScope={...scope}, entries:DrawingEntry[]=[]
   let projectedTiles=0, points=0, totalText=0
@@ -35,7 +35,7 @@ export function prepareDrawing(commands:DrawCommand[],scope:Rect,measure:CanvasR
     const touched=intersectDrawingRect(translate(ink,scope),scope)
     if(touched.width===0||touched.height===0)return true
     projectedTiles+=tiles(touched)
-    if(projectedTiles>MAX_TOUCHES)return false
+    if(projectedTiles>maxTouches)return false
     entries.push({command,touched,note})
     return true
   }
@@ -88,7 +88,7 @@ export function prepareDrawing(commands:DrawCommand[],scope:Rect,measure:CanvasR
   return entries.length?{scope:clonedScope,entries}:null
 }
 
-export function drawAgentEntry(ctx:CanvasRenderingContext2D,scope:Rect,entry:DrawingEntry){
+export function drawCommand(ctx:CanvasRenderingContext2D,scope:Rect,entry:DrawingEntry){
   const cmd=entry.command
   ctx.save()
   try {

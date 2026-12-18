@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import {test} from 'node:test'
-import {prepareDrawing} from './agentRendering.ts'
+import {prepareDrawing} from './drawingCommands.ts'
 import type {DrawCommand} from './types.ts'
 
 const measure={measureText(text:string){return {width:text.length*8,actualBoundingBoxDescent:12}}} as CanvasRenderingContext2D
