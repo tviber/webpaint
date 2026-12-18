@@ -14,14 +14,14 @@ export interface PaintApi {
   deleteSelection(): void;
   copy(): Promise<void>;
   cut(): Promise<void>;
-  paste(): Promise<boolean>;
+  paste(): Promise<boolean|null>;
   pasteLocal(onlyUnsynced?: boolean): boolean;
   pasteImage(file: Blob, fromClipboard?: boolean): Promise<void>;
   resize(width: number,height: number,scale?: boolean): void;
   rotate(degrees: 90 | -90 | 180): void;
   flip(axis: 'horizontal' | 'vertical'): void;
-  importFile(file: Blob, asLayer?: boolean): Promise<void>;
-  insertDiagram(file: Blob): Promise<void>;
+  importFile(file: Blob, asLayer?: boolean): Promise<boolean>;
+  insertDiagram(file: Blob): Promise<boolean>;
   exportImage(type?: string, quality?: number): Promise<Blob>;
   newImage(width?: number, height?: number): void;
   selectAll(): void;

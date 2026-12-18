@@ -124,14 +124,14 @@
   function openFile(layer = false) { importOnCanvas = layer; fileInput.click() }
   async function importBlob(file: File|Blob, layer = false) {
     try {
-      await paint?.importFile(file, layer)
+      if (!(await paint?.importFile(file, layer))) return
       if (!layer) { fileLabel = (file instanceof File ? file.name : '粘贴图片').replace(/\.[^.]+$/, ''); dirty = false; requestAnimationFrame(fit) }
       notify(layer ? '已插入图片' : '已打开图片')
     } catch { notify('无法打开这张图片，请使用 PNG、JPEG、WebP 或 BMP。') }
   }
   async function insertDiagram(image: Blob) {
     if (!paint) throw new Error('画布尚未就绪。')
-    await paint.insertDiagram(image)
+    if (!(await paint.insertDiagram(image))) throw new Error('画布已更换，未插入图片。')
     tool = 'select'
     requestAnimationFrame(fit)
     notify('已插入图片，原图保留在左侧。')
@@ -222,7 +222,6 @@
       else if (key === 'a' && !side) { e.preventDefault(); tool = 'select'; paint?.selectAll() }
       else if (key === 'v' && !e.shiftKey && !e.altKey && !side && paint?.pasteLocal(true)) {
         e.preventDefault()
-        tool = 'select'
       }
       else if ((key === 'c' || key === 'x') && info.selection && !side && (e.target instanceof HTMLCanvasElement || !window.getSelection()?.toString())) { e.preventDefault(); void (key === 'x' ? paint?.cut() : paint?.copy()) }
       return
@@ -244,17 +243,15 @@
       ?? [...(data?.items ?? [])].find(item => item.kind === 'file' && item.type.startsWith('image/'))?.getAsFile()
     if (file) {
       e.preventDefault()
-      try { await paint.pasteImage(file,e.isTrusted); tool = 'select' }
+      try { await paint.pasteImage(file,e.isTrusted) }
       catch { notify('无法粘贴这张图片。') }
     } else if (!data?.types.length && paint.pasteLocal()) {
       e.preventDefault()
-      tool = 'select'
     }
   }
   async function pasteFromToolbar() {
     try {
-      if (await paint?.paste()) tool = 'select'
-      else notify('剪贴板里没有可粘贴的图片。')
+      if (await paint?.paste()===false) notify('剪贴板里没有可粘贴的图片。')
     } catch {notify('无法粘贴这张图片。')}
   }
   function shownTool() { return toolGroups.flatMap(g => [...g.items]).find(item => item.id === tool)?.label ?? '画笔' }
@@ -354,7 +351,7 @@
     <div class="surface" aria-label="绘图工作区">
       {#if suggestSelection && !info.selection}<div class="selection-guide"><SquareDashed size={17}/> 拖动框选文字和图形。 <Button aria-label="关闭提示" class="icon" onclick={() => suggestSelection=false}><X size={15}/></Button></div>{/if}
       <div class="canvas-holder">
-        <PaintCanvas bind:this={paint} {tool} {foreground} {background} {size} {filled} {zoom} onchange={modified} onpick={setColor} onerror={notify} />
+        <PaintCanvas bind:this={paint} {tool} {foreground} {background} {size} {filled} {zoom} onchange={modified} onpick={setColor} onerror={notify} onpaste={() => tool='select'} />
       </div>
     </div>
     {#if side}

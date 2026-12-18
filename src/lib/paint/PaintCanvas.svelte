@@ -3,16 +3,17 @@
   import { bounds, clampDimensions, contains, has, limit, overlaps, remapRect, resizeFromAnchor, shape, translate, type ResizeAnchor } from './geometry';
   import { encodeCanvas, floodFill, makeCanvas } from './raster';
   import { readLocalDocument, saveLocalDocument } from './documentStorage';
+  import { CanvasEdits } from './canvasEdits';
   import CanvasTextEditor from './CanvasTextEditor.svelte';
   import { clipboardImageType, encodeRegionMetadata, readRegionMetadata, regionClipboardType, type RegionMetadata } from './regionClipboard';
   import { SparseRaster, canFlattenRaster } from './sparseRaster';
   import type { PaintState, Point, Rect, RegionNote, Tool } from './types';
 
   let { tool='brush', foreground='#181a23', background='#ffffff', size=3, filled=false, zoom=1,
-    onchange, onpick, onerror }: {
+    onchange, onpick, onerror, onpaste }: {
     tool?: Tool; foreground?: string; background?: string; size?:number; filled?:boolean; zoom?:number;
     onchange?: (state:PaintState)=>void; onpick?: (color:string)=>void;
-    onerror?: (message:string)=>void;
+    onerror?: (message:string)=>void; onpaste?:()=>void;
   } = $props();
 
   type Frame = { raster:SparseRaster; area:Rect; paper:string|null; notes:RegionNote[] };
@@ -50,6 +51,7 @@
   let previous:Frame[]=[], future:Frame[]=[];
   let internal:{image:HTMLCanvasElement; notes:RegionNote[]; inSystem:boolean}|null=null;
   let gesture:Gesture|null=null;
+  const edits=new CanvasEdits(()=>!!gesture||!!pan);
   const shapes:Tool[]=['line','rect','ellipse','triangle','arrow'];
   const pen:Tool[]=['brush','pencil','eraser'];
   const historyBytes=96*1024*1024;
@@ -157,6 +159,7 @@
     gesture=null;transformPreview=null;
     if(overlay.hasPointerCapture(g.id))overlay.releasePointerCapture(g.id);
     if(g.before)restore(g.before);
+    edits.gestureEnded();
   }
   function operation(action:()=>void){
     stopGesture();
@@ -213,7 +216,7 @@
       }
     })();
     return ()=>{
-      live=false;observer.disconnect();
+      live=false;observer.disconnect();edits.reset();
       surface?.removeEventListener('scroll',scrolled);
       cancelAnimationFrame(viewFrame);
     };
@@ -402,7 +405,12 @@
   function scaleTransform(source:Rect,anchor:ResizeAnchor):SelectionTransform{
     return {kind:'scale',source,destination:source,anchor,image:raster.image(source)};
   }
+  function finishUncaptured(e:PointerEvent){
+    if(e.isTrusted&&(gesture?.id===e.pointerId||pan?.id===e.pointerId)&&!overlay.hasPointerCapture(e.pointerId))
+      pointerUp(e,false);
+  }
   function startSelectionResize(e:PointerEvent,anchor:ResizeAnchor){
+    finishUncaptured(e);
     if(e.shiftKey||e.button===1){pointerDown(e);return;}
     if(!ready||!selection||tool!=='select'||e.button!==0||gesture||pan)return;
     e.preventDefault();overlay.focus({preventScroll:true});
@@ -424,6 +432,7 @@
     finishTransform({...scaleTransform(source,anchor),destination});
   }
   function pointerDown(e:PointerEvent){
+    finishUncaptured(e);
     if(!ready||(e.button!==0&&e.button!==1)||gesture||pan)return;
     if(draft)commitText();
     if(tool!=='select'||e.button===1)deselect();
@@ -494,11 +503,17 @@
     }
   }
   function pointerMove(e:PointerEvent){
+    const isOurPointer=pan?.id===e.pointerId||gesture?.id===e.pointerId;
+    if(!isOurPointer)return;
+    // If the mouse was released outside the document while capture was lost,
+    // its next move reports no buttons. Finish at the preview, not at re-entry.
+    if(e.isTrusted&&e.pointerType==='mouse'&&e.buttons===0){pointerUp(e,false);return;}
     if(pan?.id===e.pointerId){panTo(e);return;}
-    const g=gesture;if(!g||g.id!==e.pointerId)return;
-    const events=e.getCoalescedEvents?.()??[];
-    if(events.length)for(const evt of events)sample(g,evt);
-    else sample(g,e);
+    const g=gesture!;
+    // Coalesced samples preserve continuous pen strokes. The dispatched sample
+    // is the preview position for a selection or shape, even at viewport edges.
+    if(g.before)for(const evt of e.getCoalescedEvents?.()??[])sample(g,evt);
+    sample(g,e);
     if(g.before)paintMain();
     if(g.transform)transformPreview=g.transform.destination;
     drawOverlay();
@@ -506,13 +521,13 @@
   function release(e:PointerEvent){
     if(overlay.hasPointerCapture(e.pointerId))overlay.releasePointerCapture(e.pointerId);
   }
-  function pointerUp(e:PointerEvent){
-    if(pan?.id===e.pointerId){pan=null;release(e);rememberDocument();return;}
+  function pointerUp(e:PointerEvent,useEndpoint=true){
+    if(pan?.id===e.pointerId){pan=null;release(e);rememberDocument();edits.gestureEnded();return;}
     const g=gesture;if(!g||g.id!==e.pointerId)return;
     // Commit the selection where it was previewed. Release coordinates can
     // disagree with the last move; they must not reposition an already drawn patch.
-    if(!g.transform)sample(g,e);
-    gesture=null;transformPreview=null;release(e);
+    if(useEndpoint&&!g.transform)sample(g,e);
+    gesture=null;transformPreview=null;release(e);edits.gestureEnded();
     if(g.transform){
       finishTransform(g.transform);
       return;
@@ -533,7 +548,7 @@
     }
   }
   function pointerCancel(e:PointerEvent){
-    if(pan?.id===e.pointerId){pan=null;rememberDocument();}
+    if(pan?.id===e.pointerId){pan=null;release(e);rememberDocument();edits.gestureEnded();}
     const g=gesture;
     if(g?.id===e.pointerId){stopGesture();drawOverlay();}
   }
@@ -619,52 +634,65 @@
       selection=r;
     });
   }
-  export function pasteLocal(onlyUnsynced=false){
-    if(!internal||(onlyUnsynced&&internal.inSystem))return false;
-    const {image,notes:copied}=internal;
+  type ClipboardStamp = {image:HTMLCanvasElement|ImageBitmap; notes:RegionNote[]};
+  function applyPaste(value:ClipboardStamp|null):boolean{
+    if(!value)return false;
+    const {image,notes:copied}=value;
+    commitText();
     stamp(image,image.width,image.height,true,copied);
+    onpaste?.();overlay.focus({preventScroll:true});
     return true;
   }
-  async function stampClipboardImage(file:Blob,metadata:RegionMetadata|null=null){
-    await decodeImage(file,bitmap=>{
-      commitText();
-      const copied=metadata?.width===bitmap.width&&metadata.height===bitmap.height?metadata.notes:[];
-      stamp(bitmap,bitmap.width,bitmap.height,true,copied);
-    });
+  const closeClipboardImage=(value:ClipboardStamp|null)=>{
+    if(value?.image instanceof ImageBitmap)value.image.close();
+  };
+  export function pasteLocal(onlyUnsynced=false){
+    if(!internal||(onlyUnsynced&&internal.inSystem))return false;
+    const {image,notes}=internal;
+    if(edits.canApplyNow)applyPaste({image,notes});
+    else void edits.enqueue(async()=>({image,notes}),applyPaste).catch(()=>onerror?.('无法粘贴这张图片。'));
+    return true;
+  }
+  async function decodeClipboardImage(file:Blob,metadata:RegionMetadata|null=null):Promise<ClipboardStamp>{
+    const image=await decodeImage(file);
+    const notes=metadata?.width===image.width&&metadata.height===image.height?metadata.notes:[];
+    return {image,notes};
   }
   export async function pasteImage(file:Blob,fromClipboard=false){
-    let metadata:RegionMetadata|null=null;
-    if(fromClipboard&&file.size<=48*1024*1024&&navigator.clipboard?.read){
-      try {
-        for(const item of await navigator.clipboard.read()){
-          const type=clipboardImageType(item);
-          if(!type||!item.types.includes(regionClipboardType))continue;
-          const image=await item.getType(type);
-          if(image.type!==file.type||image.size!==file.size)continue;
-          const [expected,actual]=await Promise.all([file.arrayBuffer(),image.arrayBuffer()]);
-          const bytes=new Uint8Array(actual);
-          if(new Uint8Array(expected).every((byte,i)=>byte===bytes[i])){
-            metadata=await readRegionMetadata(item);break;
+    await edits.enqueue(async()=>{
+      let metadata:RegionMetadata|null=null;
+      if(fromClipboard&&file.size<=48*1024*1024&&navigator.clipboard?.read){
+        try {
+          for(const item of await navigator.clipboard.read()){
+            const type=clipboardImageType(item);
+            if(!type||!item.types.includes(regionClipboardType))continue;
+            const image=await item.getType(type);
+            if(image.type!==file.type||image.size!==file.size)continue;
+            const [expected,actual]=await Promise.all([file.arrayBuffer(),image.arrayBuffer()]);
+            const bytes=new Uint8Array(actual);
+            if(new Uint8Array(expected).every((byte,i)=>byte===bytes[i])){
+              metadata=await readRegionMetadata(item);break;
+            }
           }
-        }
-      } catch { /* The browser event already supplied the image. */ }
-    }
-    await stampClipboardImage(file,metadata);
+        } catch { /* The browser event already supplied the image. */ }
+      }
+      return decodeClipboardImage(file,metadata);
+    },applyPaste,closeClipboardImage);
   }
-  export async function paste(){
-    commitText();
+  export async function paste():Promise<boolean|null>{
     if(pasteLocal(true))return true;
-    if(navigator.clipboard?.read){
+    const available=internal;
+    return (await edits.enqueue(async()=>{
+      if(!navigator.clipboard?.read)return available;
       let items:ClipboardItem[];
       try {items=await navigator.clipboard.read();}
-      catch {return pasteLocal();}
+      catch {return available;}
       for(const item of items){
         const type=clipboardImageType(item);
-        if(type){await stampClipboardImage(await item.getType(type),await readRegionMetadata(item));return true;}
+        if(type)return decodeClipboardImage(await item.getType(type),await readRegionMetadata(item));
       }
-      return false;
-    }
-    return pasteLocal();
+      return null;
+    },applyPaste,closeClipboardImage))??null;
   }
   function replaceWithImage(c:HTMLCanvasElement,w:number,h:number){
     setSize(w,h);paper=null;raster=new SparseRaster();
@@ -729,14 +757,14 @@
       ctx.scale(axis==='horizontal'?-1:1,axis==='vertical'?-1:1);
     });
   }
-  async function decodeImage(file:Blob,use:(bitmap:ImageBitmap)=>void){
-    if(file.type && !/^image\/(png|jpeg|webp|bmp|gif|x-ms-bmp)$/.test(file.type.toLowerCase()))throw new Error('请选择 PNG、JPEG、WebP、BMP 或 GIF 图像');
+  function decodeImage(file:Blob):Promise<ImageBitmap>{
+    if(file.type&&!/^image\/(png|jpeg|webp|bmp|gif|x-ms-bmp)$/.test(file.type.toLowerCase()))throw new Error('请选择 PNG、JPEG、WebP、BMP 或 GIF 图像');
     if(file.size>48*1024*1024)throw new Error('图像文件不能超过 48 MB');
-    const bitmap=await createImageBitmap(file);
-    try {use(bitmap);} finally {bitmap.close();}
+    return createImageBitmap(file);
   }
-  export async function importFile(file:Blob,asLayer=false){
-    await decodeImage(file,bitmap=>{
+  export async function importFile(file:Blob,asLayer=false):Promise<boolean>{
+    if(!asLayer)edits.reset();
+    const applied=await edits.enqueue(()=>decodeImage(file),bitmap=>{
       if(asLayer)commitText();else draft=null;
       if(asLayer)stamp(bitmap,bitmap.width,bitmap.height);
       else operation(()=>{
@@ -745,16 +773,16 @@
         setSize(w,h);raster=new SparseRaster();paper=null;
         raster.draw(artBounds(),ctx=>ctx.drawImage(bitmap,0,0,w,h));selection=null;notes=[];
       });
-    });
+      return true;
+    },bitmap=>bitmap.close());
+    return applied===true;
   }
-  export async function insertDiagram(file:Blob) {
-    const diagram=await createImageBitmap(file);
-    try {
+  export async function insertDiagram(file:Blob):Promise<boolean>{
+    const inserted=await edits.enqueue(()=>createImageBitmap(file),diagram=>{
       commitText();
       const extra=300;
       const ratio=Math.min(1,(extra-24)/diagram.width,Math.max(1,height-24)/diagram.height);
-      const w=Math.max(1,Math.round(diagram.width*ratio));
-      const h=Math.max(1,Math.round(diagram.height*ratio));
+      const w=Math.max(1,Math.round(diagram.width*ratio)),h=Math.max(1,Math.round(diagram.height*ratio));
       const x=originX+width+Math.floor((extra-w)/2),y=originY+Math.floor((height-h)/2);
       operation(()=>{
         width+=extra;
@@ -762,18 +790,20 @@
         raster.draw(placed,ctx=>ctx.drawImage(diagram,x,y,w,h));
         selection=placed;
       });
-    } finally {diagram.close();}
+      return true;
+    },diagram=>diagram.close());
+    return inserted===true;
   }
   export function exportImage(type='image/png',quality=.92):Promise<Blob>{
     commitText();
     return encodeCanvas(imageAt(artBounds()),type,quality);
   }
   export function newImage(w=960,h=600){
-    draft=null;
+    edits.reset();draft=null;
     operation(()=>{setSize(Math.max(1,Math.round(w)),Math.max(1,Math.round(h)));raster=new SparseRaster();paper=background;selection=null;notes=[];});
   }
   export function loadExample(){
-    draft=null;
+    edits.reset();draft=null;
     operation(()=>{
       setSize(960,600);raster=new SparseRaster();paper=background;selection=null;notes=[];
       const region={x:112,y:87,width:758,height:410};
@@ -796,24 +826,28 @@
   }
 </script>
 
+<!-- Capture keeps normal drags reliable outside the artboard; window bubbling
+     also keeps tracking if capture is lost or taken away before pointerup. -->
+<svelte:window onpointermove={pointerMove} onpointerup={event=>pointerUp(event)} onpointercancel={pointerCancel} />
 <div class="artboard" bind:this={artboard} style:width={width*zoom+'px'} style:height={height*zoom+'px'}>
   <div class="view" style:left={(buffer.x-originX)*zoom+'px'} style:top={(buffer.y-originY)*zoom+'px'}
     style:width={buffer.width*zoom+'px'} style:height={buffer.height*zoom+'px'}>
     <canvas class="illustration" bind:this={canvas} aria-label="画布内容" style:image-rendering={zoom>1?'pixelated':'auto'}></canvas>
     <canvas class="input" bind:this={overlay} aria-label="画布工具" tabindex="0"
       style:cursor={tool==='pan'?'grab':tool==='text'?'text':tool==='select'&&selection?'move':'crosshair'}
-      onpointerdown={pointerDown} onpointermove={pointerMove} onpointerup={pointerUp}
-      onpointercancel={pointerCancel} onlostpointercapture={pointerCancel} oncontextmenu={(e)=>e.preventDefault()}
+      onpointerdown={pointerDown} oncontextmenu={(e)=>e.preventDefault()}
     ></canvas>
   </div>
   {#if tool==='select' && handleRect}
     {#each handles as handle (handle.label)}
-      <button type="button" class="selection-handle" aria-label={'调整选区大小：'+handle.label}
+      <button type="button" class="selection-handle"
+        class:tiny={handleRect.width*zoom<9||handleRect.height*zoom<9}
+        aria-label={'调整选区大小：'+handle.label}
         style:left={(handleRect.x-originX+handleRect.width*(handle.x+1)/2)*zoom+'px'}
         style:top={(handleRect.y-originY+handleRect.height*(handle.y+1)/2)*zoom+'px'}
         style:cursor={handle.cursor+'-resize'}
-        style:--hit-x={Math.max(8,Math.min(20,handleRect.width*zoom/3))+'px'}
-        style:--hit-y={Math.max(8,Math.min(20,handleRect.height*zoom/3))+'px'}
+        style:--hit-x={Math.min(20,handleRect.width*zoom/3)+'px'}
+        style:--hit-y={Math.min(20,handleRect.height*zoom/3)+'px'}
         onpointerdown={event=>startSelectionResize(event,handle)} onkeydown={event=>resizeKey(event,handle)}
       ></button>
     {/each}
@@ -839,6 +873,9 @@
     width:var(--hit-x); height:var(--hit-y); padding:0; border:0; background:transparent;
     touch-action:none;
   }
+  /* Tiny handles remain available to Tab + arrows but never cover the moving area. */
+  .selection-handle.tiny { width:8px;height:8px;opacity:0;pointer-events:none; }
+  .selection-handle.tiny:focus-visible { opacity:1; }
   .selection-handle::after {
     content:""; width:6px; height:6px; background:white; border:1px solid var(--focus,#376fb3);
     pointer-events:none;
