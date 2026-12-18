@@ -1,23 +1,16 @@
-import { assertSupportedCompatibleProvider, compatibleRequest, relayPath } from './transport.ts'
+import { assertSupportedCompatibleProvider, connectionMode, providerBase, requestProvider, type ConnectionMode } from './transport.ts'
+export { providerBase } from './transport.ts'
 
 export type ProviderModel = {id: string; enabled: boolean; vision: boolean; manual?: boolean; visionOverride?: boolean}
-export type Provider = {id: string; name: string; base: string; token: string; remember: boolean; models: ProviderModel[]}
+export type Provider = {id: string; name: string; base: string; token: string; remember: boolean; connection?: ConnectionMode; models: ProviderModel[]}
 export type ProviderState = {providers: Provider[]; defaultModel: {providerId: string; modelId: string} | null}
-export type VisionTarget = {base: string; model: string; token: string; providerName: string}
+export type VisionTarget = {base: string; model: string; token: string; providerName: string; connection?:ConnectionMode}
 
 const KEY='webpaint:providers:1', MAX_MODELS=1000, MAX_PROVIDERS=20
 const object=(v:unknown)=>v && typeof v==='object' && !Array.isArray(v) ? v as Record<string,unknown> : {}
 const str=(v:unknown,max:number)=>typeof v==='string' ? v.trim().slice(0,max) : ''
 export const emptyProviders=():ProviderState=>({providers:[],defaultModel:null})
 
-export function providerBase(input:string): string {
-  const url=new URL(input.trim())
-  if(url.protocol!=='https:' || url.username || url.password || url.search || url.hash)
-    throw Error('请输入不带账号密码、查询参数或锚点的 HTTPS 地址。')
-  let path=url.pathname.replace(/\/+$/,'').replace(/\/(?:chat\/completions|models)$/,'')
-  if(!path)path='/v1'
-  return url.origin+path
-}
 export function modelId(v:unknown): string {
   return typeof v==='string' && /^[^\s\u0000-\u001f\u007f]{1,240}$/u.test(v.trim())?v.trim():''
 }
@@ -29,7 +22,8 @@ export function defaultVision(settings:ProviderState):VisionTarget|null {
   if(!provider||!model)return null
   try {
     assertSupportedCompatibleProvider(provider.base,provider.token)
-    return {base:providerBase(provider.base),model:model.id,token:provider.token,providerName:provider.name}
+    const connection=connectionMode(provider)
+    return {base:providerBase(provider.base),model:model.id,token:provider.token,providerName:provider.name,...(connection==='relay'||provider.connection?{connection}:{})}
   }catch{return null}
 }
 export function replaceProvider(settings:ProviderState,provider:Provider):ProviderState {
@@ -60,7 +54,8 @@ function sanitized(raw:unknown):ProviderState {
       ids.add(mId)
       models.push({id:mId,enabled:m.enabled===true,vision:m.vision===true,manual:m.manual===true,visionOverride:m.visionOverride===true})
     }
-    result.providers.push({id,name,base,token:entry.remember===true?str(entry.token,4096):'',remember:entry.remember===true,models})
+    result.providers.push({id,name,base,token:entry.remember===true?str(entry.token,4096):'',remember:entry.remember===true,models,
+      ...(entry.connection==='relay'||entry.connection==='direct'?{connection:entry.connection}:{})})
   }
   const d=object(defaultModel)
   if(typeof d.providerId==='string' && typeof d.modelId==='string'){
@@ -110,19 +105,10 @@ export function isVisionModel(entry:Record<string,unknown>,id:string):boolean {
   return /^(?:gpt-(?:4o|4\.1|5)(?:$|[-.])|gemini-(?:2\.5|3)(?:$|[-.])|(?:qwen[23](?:\.5)?[-_]?vl|qwen[-_]vl)(?:$|[-_])|claude-(?:3|sonnet-4|opus-4|haiku-4)(?:$|[-.]))/.test(name)
     && !/(?:audio|transcrib|realtime|tts|image-generation|embedding)/.test(name)
 }
-export async function fetchModels(base:string,token:string,signal:AbortSignal,send=fetch):Promise<ProviderModel[]> {
-  assertSupportedCompatibleProvider(base,token)
-  const upstream=new URL(providerBase(base)+'/models')
-  const relay=relayPath(upstream,'models')
-  if(relay&&!token.trim())throw Error('请填写百炼北京按量付费 API Key。')
-  const response=await send(relay?compatibleRequest(upstream,'models'):upstream.href,{
-    headers:token?{Authorization:'Bearer '+token}:{}, credentials:'omit', redirect:'error', signal,
-    referrerPolicy:'no-referrer',
-  })
+export async function fetchModels(base:string,token:string,signal:AbortSignal,send=fetch,connection?:ConnectionMode):Promise<ProviderModel[]> {
+  const response=await requestProvider({base,token,connection},'models',signal,undefined,send)
   if(response.status===404||response.status===405)throw Error('此地址没有返回模型列表。请检查 API 地址，或手动添加模型 ID。')
   if(!response.ok)throw Error('无法获取模型列表（HTTP '+response.status+'）。')
-  if(relay && !/^application\/json(?:\s*;|$)/i.test(response.headers.get('content-type')??''))
-    throw Error('此部署未启用百炼连接，请用 Vercel 部署或 vercel dev。')
   const {data}=object(await response.json())
   if(!Array.isArray(data))throw Error('模型列表格式不正确。')
   const models:ProviderModel[]=[], found=new Set<string>()

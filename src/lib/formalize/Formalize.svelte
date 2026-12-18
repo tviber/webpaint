@@ -2,6 +2,7 @@
   import { onDestroy, onMount, untrack } from 'svelte'
   import { Button } from '@ui-sdk/svelte/button'
   import RecognitionPreview from './RecognitionPreview.svelte'
+  import { connectionMode } from '../providers/transport'
   import type { CropEvidence } from './scene'
   import { Tabs, TabsList, TabsTab, TabsPanel } from '@ui-sdk/svelte/tabs'
   import { analyzeCrop, cleanTriangle, emptyDraft, example, localDraft, diagramSize, triangleLabels, triangleLayout, trianglePNG, variant, visionEndpoint, type Card, type Draft, type Recognition, type VisionSettings } from './model'
@@ -52,11 +53,11 @@
   })
 
   $effect(()=>{
-    const next=provider?{base:provider.base,model:provider.model,token:provider.token}:null
+    const next=provider?{base:provider.base,model:provider.model,token:provider.token,connection:connectionMode(provider)}:null
     untrack(()=>{
       const old=previousTarget
       previousTarget=next
-      if(!!old!==!!next || (old&&next&&(old.base!==next.base||old.model!==next.model||old.token!==next.token))) {
+      if(!!old!==!!next || (old&&next&&(old.base!==next.base||old.model!==next.model||old.token!==next.token||old.connection!==next.connection))) {
         if(busy){cancelAnalysis();status='';error=''}
       }
     })
@@ -235,7 +236,7 @@
         </section>
         <div class="vision-controls">
           {#if provider}
-            <div class="model-line"><strong>{provider.providerName}</strong><span>{provider.model}</span></div>
+            <div class="model-line"><strong>{provider.providerName}</strong><span>{provider.model}</span>{#if connectionMode(provider)==='relay'}<span>经 WebPaint 转发</span>{/if}</div>
             {#if busy}
               <Button type="button" onclick={() => { cancelAnalysis(); status = '已取消识别。' }}>取消识别</Button>
             {:else}

@@ -52,7 +52,7 @@ test('explicit vision request sends the crop only, excludes credentials and reje
     return Response.json({ choices: [{ message: { content: '{"question":"图中已经给出的题干。"}' } }] })
   }
   assert.equal((await analyzeCrop(image, { base: 'https://vision.example/v1/', token: 'test', model: 'vision-test' }, signal, mock)).provenance, '视觉模型')
-  assert.equal(String(visionEndpoint('https://vision.example')), 'https://vision.example/chat/completions')
+  assert.equal(String(visionEndpoint('https://vision.example')), 'https://vision.example/v1/chat/completions')
   assert.throws(() => visionEndpoint('http://vision.example/v1'), /HTTPS/)
   assert.throws(() => visionEndpoint('https://someone:password@vision.example/v1'), /账号密码/)
 })

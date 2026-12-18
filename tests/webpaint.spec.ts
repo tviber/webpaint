@@ -736,13 +736,13 @@ test('DashScope PAYG models and recognition use only same-origin routes',async({
     external++
     await route.abort()
   })
-  await page.route('**/api/dashscope/models',async route=>{
+  await page.route('**/api/provider-relay/models',async route=>{
     expect(route.request().method()).toBe('GET')
     expect(route.request().headers().authorization).toBe('Bearer sk-payg-fixture')
     models++
     await route.fulfill({json:{data:[{id:'qwen-vl-fixture',input_modalities:['text','image']}]}})
   })
-  await page.route('**/api/dashscope/chat/completions',async route=>{
+  await page.route('**/api/provider-relay/chat/completions',async route=>{
     expect(route.request().method()).toBe('POST')
     expect(route.request().headers().authorization).toBe('Bearer sk-payg-fixture')
     expect(route.request().postDataJSON().model).toBe('qwen-vl-fixture')
@@ -758,4 +758,32 @@ test('DashScope PAYG models and recognition use only same-origin routes',async({
   await page.getByRole('button',{name:/发送到 dashscope.aliyuncs.com 并识别/}).click()
   await expect(page.getByText('百炼测试',{exact:true})).toBeVisible()
   expect({external,models,recognition}).toEqual({external:0,models:1,recognition:1})
+})
+
+
+test('a second OpenAI-compatible provider can switch from failed browser direct to the same generic relay',async({page})=>{
+  let direct=0,relayed=0
+  await page.route('https://openrouter.ai/api/v1/models',async route=>{direct++;await route.abort()})
+  await page.route('**/api/provider-relay/models',async route=>{
+    relayed++
+    expect(route.request().headers()['x-webpaint-provider']).toBe('https://openrouter.ai/api/v1')
+    expect(route.request().headers().authorization).toBe('Bearer fixture-other-provider')
+    await route.fulfill({json:{data:[{id:'mock-vision',input_modalities:['image','text']}]}})
+  })
+  await page.goto('/')
+  await page.getByRole('button',{name:'打开模型设置'}).click()
+  const d=page.getByRole('dialog',{name:'模型设置'})
+  await d.getByLabel('服务商名称',{exact:true}).fill('OpenRouter')
+  await d.getByLabel('API 地址',{exact:true}).fill('https://openrouter.ai/api/v1')
+  await d.getByLabel('API Key',{exact:true}).fill('fixture-other-provider')
+  await d.getByRole('button',{name:'保存服务商'}).click()
+  await d.getByRole('button',{name:'获取模型'}).click()
+  await expect(d.getByText(/浏览器无法直连服务商/)).toBeVisible()
+  const mode=d.getByRole('combobox',{name:'连接方式',exact:true})
+  await mode.selectOption('relay')
+  await expect(d.getByRole('button',{name:'获取模型'})).toBeDisabled()
+  await d.getByRole('button',{name:'保存服务商'}).click()
+  await d.getByRole('button',{name:'获取模型'}).click()
+  await expect(d.getByRole('checkbox',{name:'mock-vision 支持图片'})).toHaveAttribute('aria-checked','true')
+  expect({direct,relayed}).toEqual({direct:1,relayed:1})
 })

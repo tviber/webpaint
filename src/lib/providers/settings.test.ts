@@ -26,7 +26,7 @@ test('default target is bound to one enabled vision model and credential does no
 })
 test('discovery sends only the saved credential and avoids following redirects',async()=>{
   const models=await fetchModels(provider.base,provider.token,new AbortController().signal,async(url,opts)=>{
-    assert.equal(url,'https://provider.example/v1/models')
+    assert.equal(String(url),'https://provider.example/v1/models')
     assert.equal(opts?.redirect,'error')
     assert.equal(opts?.credentials,'omit')
     assert.equal(new Headers(opts?.headers).get('authorization'),'Bearer test-secret')

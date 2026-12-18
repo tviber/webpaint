@@ -5,7 +5,7 @@
   import { Checkbox } from '@ui-sdk/svelte/checkbox'
   import { Input } from '@ui-sdk/svelte/input'
   import FieldSelect from '../ui/FieldSelect.svelte'
-  import { DASHSCOPE_PAYG_BASE, isRestrictedAlibabaPlan } from './transport'
+  import { connectionMode, defaultConnection, DASHSCOPE_PAYG_BASE, isRestrictedAlibabaPlan, type ConnectionMode } from './transport'
   import { defaultVision, deleteProvider, fetchModels, mergeModelList, modelId, providerBase, replaceProvider,
     type Provider, type ProviderModel, type ProviderState } from './settings'
 
@@ -20,10 +20,16 @@
   let target=$derived(defaultVision(settings))
   let options=$derived(settings.providers.map(p=>({value:p.id,label:p.name})))
   let name=$state(''), base=$state(''), token=$state(''), remember=$state(false)
+  let connectionChoice=$state<ConnectionMode>()
+  let mode=$derived(connectionChoice??defaultConnection(base))
+  const connectionOptions=[
+    {value:'direct',label:'浏览器直连'},
+    {value:'relay',label:'同源转发（经 WebPaint）'},
+  ] as const
   let manual=$state(''), query=$state('')
   let restricted=$derived(isRestrictedAlibabaPlan(base)||/^sk-sp-/i.test(token.trim()))
   let chosenRestricted=$derived(!!chosen&&(isRestrictedAlibabaPlan(chosen.base)||/^sk-sp-/i.test(chosen.token)))
-  let changedConnection=$derived(chosen?.base!==base.trim()||chosen?.token!==token.trim())
+  let changedConnection=$derived(chosen?.base!==base.trim()||chosen?.token!==token.trim()||(chosen&&connectionMode(chosen)!==mode))
   let filter=$derived(chosen?.models.filter(m=>m.id.toLowerCase().includes(query.trim().toLowerCase()))??[])
   let busy=$state(false), warning=$state(''), status=$state(''), pendingDelete=$state(false)
   let request:AbortController|undefined
@@ -39,15 +45,16 @@
   let editingBase=$derived(chosen?.base)
   let editingToken=$derived(chosen?.token)
   let editingRemember=$derived(chosen?.remember)
+  let editingConnection=$derived(chosen?.connection)
   $effect(()=>{
-    const args=[editingId,editingName,editingBase,editingToken,editingRemember] as const
+    const args=[editingId,editingName,editingBase,editingToken,editingRemember,editingConnection] as const
     untrack(()=>syncConnection(...args))
   })
 
-  function syncConnection(id?:string,nextName?:string,nextBase?:string,nextToken?:string,nextRemember?:boolean) {
+  function syncConnection(id?:string,nextName?:string,nextBase?:string,nextToken?:string,nextRemember?:boolean,nextConnection?:ConnectionMode) {
     cancelFetch()
     pendingDelete=false;manual='';query=''
-    name=nextName??'';base=nextBase??'';token=nextToken??'';remember=nextRemember??false
+    name=nextName??'';base=nextBase??'';token=nextToken??'';remember=nextRemember??false;connectionChoice=nextConnection
   }
   async function startAdd(){
     if(settings.providers.length>=20)return
@@ -64,7 +71,7 @@
   async function usePayg(){
     if(chosen)await startAdd()
     if(chosen)return
-    name='百炼按量';base=DASHSCOPE_PAYG_BASE;token='';remember=false
+    name='百炼按量';base=DASHSCOPE_PAYG_BASE;token='';remember=false;connectionChoice='relay'
     await tick()
     const field=connection?.elements.namedItem('provider-key')
     if(field instanceof HTMLInputElement)field.focus()
@@ -80,7 +87,7 @@
       const id=current?.id??crypto.randomUUID()
       const changed=!!current && current.base!==url
       // Never forward the previous API Key to a new host. A second save can set the new key.
-      const provider={id,name:name.trim(),base:url,token:token.trim(),remember,models:current?.models??[]}
+      const provider={id,name:name.trim(),base:url,token:token.trim(),remember,connection:mode,models:current?.models??[]}
       const stored=onchange(replaceProvider(settings,provider))
       active=id
       adding=false
@@ -105,8 +112,8 @@
     const timeout=setTimeout(()=>current.abort(),15_000)
     busy=true;warning='';status=''
     try {
-      const models=await fetchModels(p.base,p.token,current.signal)
-      if(request!==current||chosen?.id!==p.id||chosen.base!==p.base||chosen.token!==p.token)return
+      const models=await fetchModels(p.base,p.token,current.signal,fetch,p.connection)
+      if(request!==current||chosen?.id!==p.id||chosen.base!==p.base||chosen.token!==p.token||connectionMode(chosen)!==connectionMode(p))return
       updateModels(mergeModelList(chosen.models,models))
       status=models.length?'已获取 '+models.length+' 个模型。':'服务商没有返回模型。'
     } catch(error){
@@ -170,6 +177,11 @@
       <label><span>API 地址</span><Input class="provider-input" bind:value={base} maxlength={1000} required placeholder="https://api.openai.com/v1" /></label>
     </div>
     <label><span>API Key</span><Input name="provider-key" class="provider-input" bind:value={token} maxlength={4096} type="password" placeholder="按服务商要求填写" autocomplete="off" /></label>
+    <div class="connect-mode">
+      <label for={uid+'-connection'}>连接方式</label>
+      <FieldSelect id={uid+'-connection'} label="连接方式" options={connectionOptions} stretch
+        bind:value={() => mode, (value:ConnectionMode) => { connectionChoice=value; warning='';status='' }} />
+    </div>
     {#if restricted}
       <div class="plan-warning" role="note">
         <span>Token Plan 和 Coding Plan 不支持 WebPaint。按量版需使用对应的 API Key。</span>
@@ -242,6 +254,8 @@
   .switch-label { color:var(--muted,#526175); font-size:12px; }
   .provider-picker :global(.add-provider) { color:var(--blue,#3158da); }
   .connection { display:grid; gap:10px; }
+  .connect-mode { display:grid; grid-template-columns:auto minmax(0,1fr); align-items:center; gap:8px; }
+  .connect-mode label { color:var(--muted,#526175); font-size:12px; }
   .row { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1.55fr); gap:8px; }
   label { display:grid; gap:3px; min-width:0; }
   .providers :global(.provider-input) { min-width:0; width:100%; height:var(--field-height,32px); box-sizing:border-box; padding:5px 8px; border:1px solid var(--line,#dce3ec); border-radius:var(--field-radius,5px); background:var(--paper,#fff); color:var(--ink,#182334); font:inherit; }
