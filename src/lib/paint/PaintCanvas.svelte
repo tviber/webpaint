@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { flushSync, onMount } from 'svelte';
+  import { flushSync, onMount, untrack } from 'svelte';
   import { bounds, clampDimensions, contains, has, limit, overlaps, shape, translate } from './geometry';
   import { encodeCanvas, floodFill, makeCanvas } from './raster';
   import { readLocalDocument, saveLocalDocument } from './documentStorage';
@@ -182,7 +182,7 @@
           const savedRaster=await SparseRaster.deserialize(document.tiles);
           if(!live)return;
           setArea(document.area);raster=savedRaster;paper=document.paper;notes=document.notes;
-          selection=document.selection&&contains(document.area,document.selection)?document.selection:null;
+          selection=tool==='select'&&document.selection&&contains(document.area,document.selection)?document.selection:null;
         }
         if(tool==='text'&&savedDraft&&typeof savedDraft==='object'){
           const d=savedDraft as NonNullable<typeof draft>;
@@ -209,7 +209,16 @@
       cancelAnimationFrame(viewFrame);
     };
   });
-  $effect(()=>{if(tool!=='text'&&draft)commitText();});
+  $effect(()=>{
+    const current=tool;
+    untrack(()=>{
+      if(current!=='select'){
+        if(gesture?.tool==='select'){stopGesture();drawOverlay();}
+        deselect();
+      }
+      if(current!=='text'&&draft)commitText();
+    });
+  });
   $effect(()=>{zoom;requestView();});
   $effect(()=>{
     const encoded=draft?JSON.stringify(draft):null;
@@ -304,6 +313,13 @@
     growTo(rect);
     draft={id:++textId,rect,text:'',font,color:foreground};
   }
+  function moveText(x:number,y:number){
+    if(!draft)return;
+    const r=draft.rect;
+    const nextX=originX+limit(Math.round(x),0,width-r.width);
+    const nextY=originY+limit(Math.round(y),0,height-r.height);
+    if(nextX!==r.x||nextY!==r.y)draft.rect={...r,x:nextX,y:nextY};
+  }
   function sizeText(w:number,h:number){
     if(!draft)return;
     const rect={...draft.rect,width:w,height:h};
@@ -356,6 +372,7 @@
   function pointerDown(e:PointerEvent){
     if(!ready||(e.button!==0&&e.button!==1)||gesture||pan)return;
     if(draft)commitText();
+    if(tool!=='select'||e.button===1)deselect();
     e.preventDefault();overlay.focus({preventScroll:true});
     if(tool==='pan'||e.button===1){
       pan={id:e.pointerId,x:e.clientX,y:e.clientY};overlay.setPointerCapture(e.pointerId);return;
@@ -494,7 +511,8 @@
     return notes.filter(n=>contains(r,n.rect)).sort((a,b)=>a.rect.y-b.rect.y||a.rect.x-b.rect.x).map(n=>n.text).join('\n');
   }
   export function selectAll(){stopGesture();selection=artBounds();update();}
-  export function clearSelection(){stopGesture();selection=null;update();}
+  function deselect(){if(selection){selection=null;update();}}
+  export function clearSelection(){stopGesture();if(selection)deselect();else drawOverlay();}
   export function crop(){
     if(!selection)return;
     const r=selection;
@@ -689,7 +707,7 @@
     {#key draft.id}
       <CanvasTextEditor x={draft.rect.x-originX} y={draft.rect.y-originY} width={draft.rect.width}
         height={draft.rect.height} {zoom} font={draft.font} color={draft.color} initialText={draft.text}
-        onchange={text=>{if(draft)draft.text=text;}} onresize={sizeText} oncommit={commitText} oncancel={()=>draft=null}/>
+        onchange={text=>{if(draft)draft.text=text;}} onmove={moveText} onresize={sizeText} oncommit={commitText} oncancel={()=>draft=null}/>
     {/key}
   {/if}
 </div>

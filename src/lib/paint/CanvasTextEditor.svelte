@@ -1,16 +1,20 @@
 <script lang="ts">
+  import { GripHorizontal } from '@lucide/svelte'
   import { onMount } from 'svelte'
 
-  let {x,y,width,height,zoom,font,color,initialText='',onchange,onresize,oncommit,oncancel}: {
+  let {x,y,width,height,zoom,font,color,initialText='',onchange,onmove,onresize,oncommit,oncancel}: {
     x:number; y:number; width:number; height:number; zoom:number; font:number; color:string; initialText?:string;
     onchange?:(text:string)=>void;
+    onmove:(x:number,y:number)=>void;
     onresize:(width:number,height:number)=>void;
     oncommit:()=>void;
     oncancel:()=>void;
   } = $props()
 
   let field:HTMLTextAreaElement
-  let resizing:{id:number; x:number; y:number; width:number; height:number; zoom:number}|null=null
+  type Handle = 'move' | 'resize'
+  let box:HTMLDivElement
+  let drag:{handle:Handle; id:number; offsetX:number; offsetY:number; x:number; y:number; width:number; height:number}|null=null
 
   onMount(()=>{
     field.value=initialText
@@ -31,22 +35,30 @@
     onresize(Math.max(24,Math.round(w)),Math.max(Math.ceil(font*1.25),Math.round(h)))
   }
 
-  function startResize(event:PointerEvent & {currentTarget:HTMLButtonElement}){
-    if(event.button!==0||resizing)return
+  function pointerInCanvas(event:PointerEvent){
+    const area=box.parentElement!.getBoundingClientRect()
+    return {x:(event.clientX-area.left)/zoom,y:(event.clientY-area.top)/zoom}
+  }
+
+  function startDrag(event:PointerEvent & {currentTarget:HTMLButtonElement},handle:Handle){
+    if(event.button!==0||drag)return
     event.preventDefault()
     event.stopPropagation()
-    resizing={id:event.pointerId,x:event.clientX,y:event.clientY,width,height,zoom}
+    const pointer=pointerInCanvas(event)
+    drag={handle,id:event.pointerId,offsetX:pointer.x,offsetY:pointer.y,x,y,width,height}
     event.currentTarget.setPointerCapture(event.pointerId)
   }
 
-  function dragResize(event:PointerEvent){
-    if(resizing?.id!==event.pointerId)return
-    sizeTo(resizing.width+(event.clientX-resizing.x)/resizing.zoom,
-      resizing.height+(event.clientY-resizing.y)/resizing.zoom)
+  function updateDrag(event:PointerEvent){
+    if(drag?.id!==event.pointerId)return
+    const pointer=pointerInCanvas(event)
+    const dx=pointer.x-drag.offsetX,dy=pointer.y-drag.offsetY
+    if(drag.handle==='move')onmove(drag.x+dx,drag.y+dy)
+    else sizeTo(drag.width+dx,drag.height+dy)
   }
 
-  function endResize(event:PointerEvent){
-    if(resizing?.id===event.pointerId)resizing=null
+  function endDrag(event:PointerEvent){
+    if(drag?.id===event.pointerId)drag=null
   }
 
   function editorKey(event:KeyboardEvent){
@@ -59,7 +71,7 @@
     }
   }
 
-  function gripKey(event:KeyboardEvent){
+  function gripKey(event:KeyboardEvent,handle:Handle){
     editorKey(event)
     const step=event.shiftKey?16:2
     const dx=event.key==='ArrowLeft'?-step:event.key==='ArrowRight'?step:0
@@ -67,21 +79,26 @@
     if(dx||dy){
       event.preventDefault()
       event.stopPropagation()
-      sizeTo(width+dx,height+dy)
+      if(handle==='move')onmove(x+dx,y+dy)
+      else sizeTo(width+dx,height+dy)
     }
   }
 </script>
 
-<div class="text-box"
+<div class="text-box" bind:this={box}
   style:left={x*zoom+'px'} style:top={y*zoom+'px'}
   style:width={width*zoom+'px'} style:height={height*zoom+'px'}
   style:font-size={font*zoom+'px'} style:color={color}
 >
   <textarea bind:this={field} aria-label="画布文字" wrap="soft" maxlength="2000" spellcheck="false"
     oninput={event=>onchange?.(event.currentTarget.value)} onkeydown={editorKey}></textarea>
-  <button type="button" class="resize" aria-label="调整文本框大小" title="拖动调整文本框大小"
-    onpointerdown={startResize} onpointermove={dragResize} onpointerup={endResize}
-    onpointercancel={endResize} onlostpointercapture={endResize} onkeydown={gripKey}
+  <button type="button" class="handle move" aria-label="移动文本框" title="拖动移动文本框"
+    onpointerdown={event=>startDrag(event,'move')} onpointermove={updateDrag} onpointerup={endDrag}
+    onpointercancel={endDrag} onlostpointercapture={endDrag} onkeydown={event=>gripKey(event,'move')}
+  ><GripHorizontal size={14} aria-hidden="true"/></button>
+  <button type="button" class="handle resize" aria-label="调整文本框大小" title="拖动调整文本框大小"
+    onpointerdown={event=>startDrag(event,'resize')} onpointermove={updateDrag} onpointerup={endDrag}
+    onpointercancel={endDrag} onlostpointercapture={endDrag} onkeydown={event=>gripKey(event,'resize')}
   ></button>
 </div>
 
@@ -98,11 +115,22 @@
     resize:none; white-space:pre-wrap; overflow-wrap:anywhere;
     caret-color:var(--focus,#376fb3);
   }
+  .handle {
+    position:absolute; display:grid; place-items:center;
+    padding:0; border:0; border-radius:3px; background:transparent; touch-action:none;
+  }
+  .move {
+    top:0; left:50%; width:34px; height:26px;
+    transform:translate(-50%,-50%); cursor:grab; color:var(--focus,#376fb3);
+  }
+  .move :global(svg) {
+    background:var(--paper,#fff); border:1px solid currentColor; border-radius:3px;
+    box-sizing:content-box; padding:0 2px; pointer-events:none;
+  }
+  .move:active { cursor:grabbing; }
   .resize {
-    position:absolute; right:0; bottom:0; width:22px; height:22px;
-    transform:translate(50%,50%); display:grid; place-items:center;
-    padding:0; border:0; border-radius:3px; background:transparent;
-    cursor:nwse-resize; touch-action:none;
+    right:0; bottom:0; width:22px; height:22px;
+    transform:translate(50%,50%); cursor:nwse-resize;
   }
   .resize::after {
     content:""; width:8px; height:8px;
