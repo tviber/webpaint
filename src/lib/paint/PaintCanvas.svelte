@@ -1,6 +1,6 @@
 <script lang="ts">
   import { flushSync, onMount, untrack } from 'svelte';
-  import { bounds, clampDimensions, contains, has, limit, overlaps, shape, translate } from './geometry';
+  import { bounds, clampDimensions, contains, has, limit, overlaps, remapRect, resizeFromAnchor, shape, translate, type ResizeAnchor } from './geometry';
   import { encodeCanvas, floodFill, makeCanvas } from './raster';
   import { readLocalDocument, saveLocalDocument } from './documentStorage';
   import CanvasTextEditor from './CanvasTextEditor.svelte';
@@ -16,8 +16,15 @@
 
   type Note = { rect:Rect; text:string };
   type Frame = { raster:SparseRaster; area:Rect; paper:string|null; notes:Note[] };
-  type SelectionMove = { source:Rect; destination:Rect; pixels:SparseRaster; };
-  type Gesture = { id:number; start:Point; previous:Point; tool:Tool; before?:Frame; move?:SelectionMove };
+  type SelectionTransform = { source:Rect; destination:Rect } & (
+    {kind:'move';pixels:SparseRaster} | {kind:'scale';anchor:ResizeAnchor;image:HTMLCanvasElement});
+  const handles = [
+    {x:-1,y:-1,label:'左上',cursor:'nwse'}, {x:0,y:-1,label:'上',cursor:'ns'}, {x:1,y:-1,label:'右上',cursor:'nesw'},
+    {x:-1,y:0,label:'左',cursor:'ew'}, {x:1,y:0,label:'右',cursor:'ew'},
+    {x:-1,y:1,label:'左下',cursor:'nesw'}, {x:0,y:1,label:'下',cursor:'ns'}, {x:1,y:1,label:'右下',cursor:'nwse'},
+  ] as const;
+  const sameRect=(a:Rect,b:Rect)=>samePosition(a,b)&&a.width===b.width&&a.height===b.height;
+  type Gesture = { id:number; start:Point; previous:Point; tool:Tool; before?:Frame; transform?:SelectionTransform };
   const samePosition=(a:Point,b:Point)=>a.x===b.x&&a.y===b.y;
   let canvas:HTMLCanvasElement;
   let artboard:HTMLDivElement;
@@ -37,6 +44,8 @@
   let overlay:HTMLCanvasElement;
   let width=$state(960), height=$state(600);
   let selection=$state<Rect|null>(null);
+  let transformPreview=$state<Rect|null>(null);
+  let handleRect=$derived(transformPreview??selection);
   let notes:Note[]=[];
   let previous:Frame[]=[], future:Frame[]=[];
   let internal:{image:HTMLCanvasElement; inSystem:boolean}|null=null;
@@ -145,7 +154,7 @@
   function stopGesture(){
     if(!gesture)return;
     const g=gesture;
-    gesture=null;
+    gesture=null;transformPreview=null;
     if(overlay.hasPointerCapture(g.id))overlay.releasePointerCapture(g.id);
     if(g.before)restore(g.before);
   }
@@ -280,17 +289,20 @@
     if(!overlay)return;
     const ctx=top();ctx.clearRect(buffer.x,buffer.y,buffer.width,buffer.height);
     const g=gesture;
-    if(g?.move){
-      const {source,destination,pixels}=g.move;
-      if(!samePosition(source,destination)){
+    if(g?.transform){
+      const {source,destination}=g.transform;
+      if(!sameRect(source,destination)){
         ctx.fillStyle=background;ctx.fillRect(source.x,source.y,source.width,source.height);
         const visible=intersect(destination,buffer);
         if(visible.width&&visible.height){
           if(paper){ctx.fillStyle=paper;ctx.fillRect(visible.x,visible.y,visible.width,visible.height);}
-          const shift={x:destination.x-source.x,y:destination.y-source.y};
-          ctx.save();ctx.translate(shift.x,shift.y);
-          pixels.render(ctx,translate(visible,{x:-shift.x,y:-shift.y}));
-          ctx.restore();
+          if(g.transform.kind==='scale') drawScaled(ctx,g.transform.image,destination);
+          else {
+            const shift={x:destination.x-source.x,y:destination.y-source.y};
+            ctx.save();ctx.translate(shift.x,shift.y);
+            g.transform.pixels.render(ctx,translate(visible,{x:-shift.x,y:-shift.y}));
+            ctx.restore();
+          }
         }
       }
       selectionBox(ctx,destination);
@@ -369,6 +381,48 @@
     ctx.fillStyle=css;ctx.fillRect(0,0,1,1);
     return Array.from(ctx.getImageData(0,0,1,1).data);
   }
+  function drawScaled(ctx:CanvasRenderingContext2D,image:HTMLCanvasElement,r:Rect){
+    ctx.imageSmoothingEnabled=false;
+    ctx.drawImage(image,r.x,r.y,r.width,r.height);
+  }
+  function finishTransform(transform:SelectionTransform){
+    const {source,destination}=transform;
+    if(sameRect(source,destination)){drawOverlay();return;}
+    operation(()=>{
+      const moving=notes.filter(n=>contains(source,n.rect));
+      forgetWithin(source);forgetWithin(destination);
+      fillBackground(source);
+      if(paper)raster.clearRect(destination);
+      if(transform.kind==='scale')raster.draw(destination,ctx=>drawScaled(ctx,transform.image,destination));
+      else raster.blit(transform.pixels,source,destination);
+      notes.push(...moving.map(n=>({text:n.text,rect:remapRect(n.rect,source,destination)})));
+      selection=destination;
+    });
+  }
+  function scaleTransform(source:Rect,anchor:ResizeAnchor):SelectionTransform{
+    return {kind:'scale',source,destination:source,anchor,image:raster.image(source)};
+  }
+  function startSelectionResize(e:PointerEvent,anchor:ResizeAnchor){
+    if(e.shiftKey||e.button===1){pointerDown(e);return;}
+    if(!ready||!selection||tool!=='select'||e.button!==0||gesture||pan)return;
+    e.preventDefault();overlay.focus({preventScroll:true});
+    if(!canFlattenRaster(selection)){onerror?.('选区太大，请缩小选区再调整大小。');return;}
+    const at=artPoint(e,true);
+    gesture={id:e.pointerId,start:at,previous:at,tool,transform:scaleTransform({...selection},anchor)};
+    overlay.setPointerCapture(e.pointerId);drawOverlay();
+  }
+  function resizeKey(e:KeyboardEvent,anchor:ResizeAnchor){
+    if(!selection||gesture||pan||e.ctrlKey||e.metaKey||e.altKey)return;
+    const step=e.shiftKey?10:1;
+    const x=e.key==='ArrowLeft'?-step:e.key==='ArrowRight'?step:0;
+    const y=e.key==='ArrowUp'?-step:e.key==='ArrowDown'?step:0;
+    if(!x&&!y)return;
+    e.preventDefault();
+    const source={...selection},destination=resizeFromAnchor(source,anchor,{x,y},artBounds());
+    if(sameRect(source,destination))return;
+    if(!canFlattenRaster(source)||!canFlattenRaster(destination)){onerror?.('选区太大，无法调整大小。');return;}
+    finishTransform({...scaleTransform(source,anchor),destination});
+  }
   function pointerDown(e:PointerEvent){
     if(!ready||(e.button!==0&&e.button!==1)||gesture||pan)return;
     if(draft)commitText();
@@ -412,7 +466,7 @@
     if(tool==='select'&&!move){selection=null;update();}
     if(move&&!canClear(move)){onerror?.('选区太大，请缩小选区再移动。');return;}
     const g:Gesture={id:e.pointerId,start:at,previous:at,tool,
-      ...(move?{move:{source:move,destination:move,pixels:raster.clone()}}:{}),
+      ...(move?{transform:{kind:'move' as const,source:move,destination:move,pixels:raster.clone()}}:{}),
       ...(pen.includes(tool)?{before:snapshot()}:{}),
     };
     gesture=g;overlay.setPointerCapture(e.pointerId);
@@ -421,13 +475,19 @@
   }
   function sample(g:Gesture,e:PointerEvent){
     const p=artPoint(e,g.tool==='select');
-    if(g.move){
-      const {source}=g.move;
-      g.move.destination={
-        ...source,
-        x:limit(source.x+p.x-g.start.x,originX,originX+width-source.width),
-        y:limit(source.y+p.y-g.start.y,originY,originY+height-source.height),
-      };
+    if(g.transform){
+      const {source}=g.transform;
+      const delta={x:p.x-g.start.x,y:p.y-g.start.y};
+      if(g.transform.kind==='scale'){
+        const next=resizeFromAnchor(source,g.transform.anchor,delta,artBounds());
+        if(canFlattenRaster(next))g.transform.destination=next;
+      }else{
+        g.transform.destination={
+          ...source,
+          x:limit(source.x+delta.x,originX,originX+width-source.width),
+          y:limit(source.y+delta.y,originY,originY+height-source.height),
+        };
+      }
     }else{
       if(pen.includes(g.tool)&&!samePosition(p,g.previous))stroke(g.tool,g.previous,p);
       g.previous=p;
@@ -440,6 +500,7 @@
     if(events.length)for(const evt of events)sample(g,evt);
     else sample(g,e);
     if(g.before)paintMain();
+    if(g.transform)transformPreview=g.transform.destination;
     drawOverlay();
   }
   function release(e:PointerEvent){
@@ -450,21 +511,10 @@
     const g=gesture;if(!g||g.id!==e.pointerId)return;
     // Commit the selection where it was previewed. Release coordinates can
     // disagree with the last move; they must not reposition an already drawn patch.
-    if(!g.move)sample(g,e);
-    gesture=null;release(e);
-    if(g.move){
-      const {source,destination,pixels}=g.move;
-      if(!samePosition(source,destination)){
-        operation(()=>{
-          const moving=notes.filter(n=>contains(source,n.rect));
-          forgetWithin(source);forgetWithin(destination);
-          fillBackground(source);
-          if(paper)raster.clearRect(destination);
-          raster.blit(pixels,source,destination);
-          notes.push(...moving.map(n=>({text:n.text,rect:translate(n.rect,{x:destination.x-source.x,y:destination.y-source.y})})));
-          selection=destination;
-        });
-      }else drawOverlay();
+    if(!g.transform)sample(g,e);
+    gesture=null;transformPreview=null;release(e);
+    if(g.transform){
+      finishTransform(g.transform);
       return;
     }
     if(g.tool==='select'){
@@ -703,6 +753,18 @@
       onpointercancel={pointerCancel} onlostpointercapture={pointerCancel} oncontextmenu={(e)=>e.preventDefault()}
     ></canvas>
   </div>
+  {#if tool==='select' && handleRect}
+    {#each handles as handle (handle.label)}
+      <button type="button" class="selection-handle" aria-label={'调整选区大小：'+handle.label}
+        style:left={(handleRect.x-originX+handleRect.width*(handle.x+1)/2)*zoom+'px'}
+        style:top={(handleRect.y-originY+handleRect.height*(handle.y+1)/2)*zoom+'px'}
+        style:cursor={handle.cursor+'-resize'}
+        style:--hit-x={Math.max(8,Math.min(20,handleRect.width*zoom/3))+'px'}
+        style:--hit-y={Math.max(8,Math.min(20,handleRect.height*zoom/3))+'px'}
+        onpointerdown={event=>startSelectionResize(event,handle)} onkeydown={event=>resizeKey(event,handle)}
+      ></button>
+    {/each}
+  {/if}
   {#if draft}
     {#key draft.id}
       <CanvasTextEditor x={draft.rect.x-originX} y={draft.rect.y-originY} width={draft.rect.width}
@@ -719,4 +781,16 @@
   .illustration { pointer-events:none; }
   .input { touch-action:none; }
   .input:focus-visible { outline-offset:-1px; }
+  .selection-handle {
+    position:absolute; z-index:1; transform:translate(-50%,-50%); display:grid; place-items:center;
+    width:var(--hit-x); height:var(--hit-y); padding:0; border:0; background:transparent;
+    touch-action:none;
+  }
+  .selection-handle::after {
+    content:""; width:6px; height:6px; background:white; border:1px solid var(--focus,#376fb3);
+    pointer-events:none;
+  }
+  @media(forced-colors:active) {
+    .selection-handle::after { background:Canvas; border-color:Highlight; }
+  }
 </style>

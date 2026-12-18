@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { bounds, clampDimensions, contains, has, overlaps, translate } from './geometry.ts';
+import { bounds, clampDimensions, contains, has, overlaps, remapRect, resizeFromAnchor, translate } from './geometry.ts';
 import { floodFill } from './raster.ts';
 
 test('reverse drag normalizes to half-open pixel bounds and translates without resizing', () => {
@@ -32,4 +32,24 @@ test('flood fill treats alpha as part of the boundary', () => {
   const data=new Uint8ClampedArray([0,0,0,0, 0,0,0,255, 0,0,0,0]);
   assert.equal(floodFill({width:3,height:1,data} as ImageData,{x:0,y:0},[2,4,6,255]),true);
   assert.deepEqual([...data],[2,4,6,255,0,0,0,255,0,0,0,0]);
+});
+
+test('all selection resize handles anchor the opposite edges, even in signed world coordinates', () => {
+  const source={x:-20,y:-10,width:30,height:40};
+  const area={x:-30,y:-20,width:60,height:60};
+  for(const x of [-1,0,1] as const)for(const y of [-1,0,1] as const){
+    if(!x&&!y)continue;
+    const result=resizeFromAnchor(source,{x,y},{x:100*x,y:100*y},area);
+    assert.equal(result.x,x<0?-30:-20);
+    assert.equal(result.y,y<0?-20:-10);
+    assert.equal(result.x+result.width,x>0?30:10);
+    assert.equal(result.y+result.height,y>0?40:30);
+    const collapsed=resizeFromAnchor(source,{x,y},{x:-100*x,y:-100*y},area);
+    assert.equal(collapsed.width,x?1:30);
+    assert.equal(collapsed.height,y?1:40);
+  }
+  assert.deepEqual(
+    remapRect({x:-18,y:-8,width:5,height:6},source,{x:5,y:10,width:15,height:60}),
+    {x:6,y:13,width:3,height:9},
+  );
 });

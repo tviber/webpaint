@@ -536,3 +536,69 @@ test('leaving selection mode clears the outline and selection commands before te
   await page.mouse.click(region.x+120,region.y+120,{button:'middle'})
   await expect(selection).toHaveCount(0)
 })
+
+test('corner handles scale pixels live, commit the last preview, and undo in one step', async ({page}) => {
+  const {overlay} = await selectedBrush(page)
+  const white=[255,255,255,255], ink=await canvasPatch(page,242,152)
+  const handle=page.getByRole('button',{name:'调整选区大小：右下',exact:true})
+  await expect(page.getByRole('button',{name:/调整选区大小：/})).toHaveCount(8)
+  const box=(await handle.boundingBox())!
+  const x=box.x+box.width/2,y=box.y+box.height/2
+  await overlay.evaluate(node=>{
+    node.addEventListener('pointerup',up=>{
+      if(!up.isTrusted)return
+      up.stopImmediatePropagation()
+      node.dispatchEvent(new PointerEvent('pointerup',{bubbles:true,pointerId:up.pointerId,clientX:0,clientY:0}))
+    },{capture:true,once:true})
+  })
+  await page.mouse.move(x,y)
+  await page.mouse.down()
+  await page.mouse.move(x+58,y+36,{steps:9})
+  expect(await overlay.evaluate((c:HTMLCanvasElement)=>
+    [...c.getContext('2d')!.getImageData(264,166,1,1).data])).toEqual(ink)
+  expect(await canvasPatch(page,242,152)).toEqual(ink)
+  await page.mouse.up()
+  await expect(page.locator('.selection-status')).toHaveText('选区 116 × 72')
+  expect(await canvasPatch(page,264,166)).toEqual(ink)
+  expect(await canvasPatch(page,242,152)).toEqual(white)
+  await page.keyboard.press('Control+z')
+  expect(await canvasPatch(page,242,152)).toEqual(ink)
+  expect(await canvasPatch(page,264,166)).toEqual(white)
+  await page.keyboard.press('Control+y')
+  expect(await canvasPatch(page,264,166)).toEqual(ink)
+})
+
+test('at zoom an edge resize cancels cleanly, then changes only the dragged axis', async ({page}) => {
+  const {overlay} = await selectedBrush(page)
+  await page.getByRole('button',{name:'缩小',exact:true}).click()
+  await expect(overlay).toHaveCSS('width','720px')
+  const left=page.getByRole('button',{name:'调整选区大小：左',exact:true})
+  const right=page.getByRole('button',{name:'调整选区大小：右',exact:true})
+  const leftBox=(await left.boundingBox())!, rightBox=(await right.boundingBox())!
+  const x=leftBox.x+leftBox.width/2,y=leftBox.y+leftBox.height/2
+  const ink=await canvasPatch(page,242,152)
+  await overlay.evaluate(node=>{
+    node.addEventListener('pointermove', move=>{
+      node.dispatchEvent(new PointerEvent('pointercancel',{bubbles:true,pointerId:move.pointerId}))
+    },{once:true})
+  })
+  await page.mouse.move(x,y)
+  await page.mouse.down()
+  await page.mouse.move(x-30,y+10,{steps:6})
+  await page.mouse.up()
+  await expect(page.locator('.selection-status')).toHaveText('选区 58 × 36')
+  expect(await canvasPatch(page,242,152)).toEqual(ink)
+  await page.mouse.move(x,y)
+  await page.mouse.down()
+  await page.mouse.move(x-30,y+14,{steps:6})
+  await page.mouse.up()
+  await expect(page.locator('.selection-status')).toHaveText('选区 98 × 36')
+  const nextRight=(await right.boundingBox())!, nextLeft=(await left.boundingBox())!
+  expect(nextRight.x+nextRight.width/2).toEqual(rightBox.x+rightBox.width/2)
+  expect(nextLeft.x+nextLeft.width/2).toBeCloseTo(x-30,0)
+  await left.focus()
+  await page.keyboard.press('Shift+ArrowRight')
+  await expect(page.locator('.selection-status')).toHaveText('选区 88 × 36')
+  await page.reload()
+  await expect(page.locator('.selection-status')).toHaveText('选区 88 × 36')
+})

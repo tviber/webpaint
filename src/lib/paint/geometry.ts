@@ -16,6 +16,25 @@ export const clampDimensions = (w:number,h:number): [number,number] => [
   Number.isFinite(h) ? limit(Math.round(h),1,4096) : 1,
 ];
 
+export type ResizeAnchor = Readonly<{x:-1|0|1; y:-1|0|1}>;
+
+export function resizeFromAnchor(rect:Rect, anchor:ResizeAnchor, delta:Point, area:Rect):Rect {
+  const right=rect.x+rect.width, bottom=rect.y+rect.height;
+  const x=anchor.x<0?limit(rect.x+delta.x,area.x,right-1):rect.x;
+  const y=anchor.y<0?limit(rect.y+delta.y,area.y,bottom-1):rect.y;
+  const nextRight=anchor.x>0?limit(right+delta.x,x+1,area.x+area.width):right;
+  const nextBottom=anchor.y>0?limit(bottom+delta.y,y+1,area.y+area.height):bottom;
+  return {x,y,width:nextRight-x,height:nextBottom-y};
+}
+
+export function remapRect(rect:Rect, from:Rect, to:Rect):Rect {
+  const sx=to.width/from.width,sy=to.height/from.height;
+  const x=to.x+Math.floor((rect.x-from.x)*sx),y=to.y+Math.floor((rect.y-from.y)*sy);
+  const right=to.x+Math.ceil((rect.x+rect.width-from.x)*sx);
+  const bottom=to.y+Math.ceil((rect.y+rect.height-from.y)*sy);
+  return {x,y,width:right-x,height:bottom-y};
+}
+
 export function shape(ctx: CanvasRenderingContext2D, tool: Tool, a: Point, b: Point, filled: boolean, width: number) {
   const r = bounds(a,b);
   ctx.beginPath();
