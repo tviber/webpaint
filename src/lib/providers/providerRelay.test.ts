@@ -233,6 +233,20 @@ test('SSE opt-in accepts only boolean true and accepts bounded JSON fallback',as
   assert.deepEqual(await result.json(),{choices:[]})
 })
 
+test('relay preserves only the allowed drawing-recovery budget',async()=>{
+  let calls=0
+  const respond:typeof fetch=async(_url,options)=>{
+    calls++
+    assert.equal(JSON.parse(String(options?.body)).max_tokens,8192)
+    return Response.json({choices:[]})
+  }
+  assert.equal((await providerRelay(streamingRequest({...payload,stream:true,max_tokens:8192}),'chat/completions',respond)).status,200)
+  for(const invalid of [8193,99999,'8192']){
+    assert.equal((await providerRelay(streamingRequest({...payload,stream:true,max_tokens:invalid}),'chat/completions',respond)).status,400)
+  }
+  assert.equal(calls,1)
+})
+
 test('SSE relay passes a split UTF-8 event before upstream closes and discards upstream headers',async()=>{
   let source!:ReadableStreamDefaultController<Uint8Array>
   const stream=new ReadableStream<Uint8Array>({start(controller){source=controller}})

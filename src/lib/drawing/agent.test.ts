@@ -143,6 +143,69 @@ test('explicit stream rejection retries as JSON, with public text parts accepted
   for(const finish of [null,'length']){
     const wire='data: '+json({choices:[{delta:{content:'{"commands":[]}'},finish_reason:finish}]})+'\n\n'
     await assert.rejects(requestDrawing(base,async()=>new Response(wire,{headers:{'content-type':'text/event-stream'}})),
-      finish===null?/中途断开/:/没有写完/)
+      finish===null?/中途断开/:/自动分步后/)
   }
+})
+
+test('truncation recovers automatically, then continues from the committed-to-draft checkpoint',async()=>{
+  const modelCalls:any[]=[]
+  const batches:any[]=[]
+  const steps:string[]=[]
+  const temporary='data:image/png;base64,R1JBTkQ='
+  const plan1={kind:'rect',x1:100,y1:200,x2:400,y2:520}
+  const plan2={kind:'line',x1:400,y1:340,x2:700,y2:340}
+  const result=await requestDrawing({
+    instruction:'画框，再连线',frame,style,provider:preference,signal:new AbortController().signal,
+    captureDraft:commands=>{
+      assert.equal(commands.length,1)
+      return {...frame,image:temporary}
+    },
+    onBatch:commands=>{batches.push(commands);return true},
+    onReply:()=>{},
+    onStep:step=>steps.push(step.kind),
+  },async(_url,options)=>{
+    const {messages,max_tokens}=JSON.parse(String(options?.body))
+    const parts=messages[1].content
+    const context=JSON.parse(parts[1].text).context
+    modelCalls.push({image:parts[0].image_url.url,context,max_tokens})
+    if(modelCalls.length===1)return Response.json({choices:[{finish_reason:'length',
+      message:{content:'先构图。\n{"commands":[{"kind":"triangle"'},
+    }]})
+    if(modelCalls.length===2)return mockResponse({description:'框已画好',commands:[plan1],next:'连线'})
+    return mockResponse({description:'连线已完成',commands:[plan1,plan2]})
+  })
+  assert.deepEqual(steps,['start','recover','continue'])
+  assert.deepEqual(modelCalls.map(c=>c.max_tokens),[4500,8192,4500])
+  assert.equal(modelCalls[1].context.maxNewCommands,4)
+  assert.match(modelCalls[1].context.recovery,/该批未画/)
+  assert.doesNotMatch(JSON.stringify(modelCalls[1].context),/triangle|先构图/)
+  assert.equal(modelCalls[2].image,temporary)
+  assert.equal(modelCalls[2].context.imageContainsDraft,true)
+  assert.equal(modelCalls[2].context.recentCommands,undefined)
+  assert.equal(modelCalls[2].context.next,'连线')
+  assert.equal(modelCalls[2].context.completedCommands,1)
+  assert.deepEqual(batches.map(b=>b.map((c:{kind:string})=>c.kind)),[['rect'],['rect','line']])
+  assert.deepEqual(result.commands.map(c=>c.kind),['rect','line'])
+})
+
+test('four-round limit returns a clearly partial draft without an unbounded inference loop',async()=>{
+  let calls=0
+  const result=await requestDrawing({instruction:'复杂图',frame,style,provider:preference,signal:new AbortController().signal},
+    async()=>mockResponse({description:'一笔',commands:[{kind:'line',x1:40+calls*10,y1:20,x2:100,y2:100+calls}],
+      next:'下一笔'+(++calls)}))
+  assert.equal(calls,4)
+  assert.equal(result.commands.length,4)
+  assert.equal(result.incomplete,true)
+})
+
+test('a network failure after a validated checkpoint keeps the earlier draft without retrying that inference',async()=>{
+  let calls=0
+  const result=await requestDrawing({instruction:'复杂图',frame,style,provider:preference,signal:new AbortController().signal},
+    async()=>{
+      if(++calls===1)return mockResponse({description:'第一笔',commands:[{kind:'line',x1:40,y1:20,x2:100,y2:100}],next:'第二笔'})
+      return Response.json({error:{message:'interrupted'}},{status:502})
+    })
+  assert.equal(calls,2)
+  assert.equal(result.commands.length,1)
+  assert.equal(result.incomplete,true)
 })

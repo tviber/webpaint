@@ -86,7 +86,8 @@ function recognitionPayload(body) {
   const allowed=new Set(['model','messages','max_tokens','max_completion_tokens','stream'])
   if(Object.keys(payload).some(key=>!allowed.has(key)) || typeof payload.model!=='string' ||
      !/^[^\s\u0000-\u001f\u007f]{1,240}$/u.test(payload.model))return null
-  if((payload.max_tokens!==4500&&payload.max_completion_tokens!==4500) ||
+  const tokenBudget=payload.max_tokens??payload.max_completion_tokens
+  if((tokenBudget!==4500&&tokenBudget!==8192) ||
      (payload.max_tokens!==undefined&&payload.max_completion_tokens!==undefined))return null
   if(payload.stream!==undefined&&payload.stream!==true)return null
   if(!Array.isArray(payload.messages)||payload.messages.length!==2)return null
@@ -101,7 +102,7 @@ function recognitionPayload(body) {
     if(text.type!=='text'||typeof text.text!=='string'||text.text.length>128_000)return null
     content.push({type:'text',text:text.text})
   }
-  return {stream:payload.stream===true,body:JSON.stringify({model:payload.model,...(payload.max_tokens!==undefined?{max_tokens:4500}:{max_completion_tokens:4500}),
+  return {stream:payload.stream===true,body:JSON.stringify({model:payload.model,...(payload.max_tokens!==undefined?{max_tokens:tokenBudget}:{max_completion_tokens:tokenBudget}),
     ...(payload.stream===true?{stream:true}:{}),messages:[{role:'system',content:system.content},{role:'user',content}]})}
 }
 

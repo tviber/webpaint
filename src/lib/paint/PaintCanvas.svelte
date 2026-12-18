@@ -662,7 +662,10 @@
         !contains({x:0,y:0,width:frame.scope.width,height:frame.scope.height},region))return null;
       scope=translate(region,frame.scope);
     }else scope=source==='selection'?selection&&{...selection}:visibleDrawingArea();
-    if(!scope||!validDrawingRect(scope)||!contains(artBounds(),scope))return null;
+    return scope?snapshotDrawingScope(scope):null;
+  }
+  function snapshotDrawingScope(scope:Rect,plan?:PreparedDrawing):DrawingFrame|null{
+    if(!validDrawingRect(scope)||!contains(artBounds(),scope))return null;
     const scale=Math.min(1,960/Math.max(scope.width,scope.height));
     const imageWidth=Math.max(1,Math.floor(scope.width*scale)),imageHeight=Math.max(1,Math.floor(scope.height*scale));
     try {
@@ -670,6 +673,11 @@
       const sx=imageWidth/scope.width,sy=imageHeight/scope.height;
       ctx.setTransform(sx,0,0,sy,-scope.x*sx,-scope.y*sy);
       render(ctx,scope);
+      if(plan){
+        ctx.save();ctx.beginPath();ctx.rect(scope.x,scope.y,scope.width,scope.height);ctx.clip();
+        for(const entry of plan.entries)drawAgentEntry(ctx,plan.scope,entry);
+        ctx.restore();
+      }
       ctx.resetTransform();
       let image=capture.toDataURL('image/png');
       const encodedLimit=1_200_000;
@@ -681,14 +689,30 @@
       if(!image.startsWith('data:image/')||image.length>encodedLimit)return null;
       let chars=2400;
       const known:RegionNote[]=[];
-      for(const note of notes.filter(n=>contains(scope!,n.rect)).sort((a,b)=>a.rect.y-b.rect.y||a.rect.x-b.rect.x)){
+      const remember=(note:RegionNote)=>{
         const text=note.text.slice(0,Math.min(chars,420)).trim();
-        if(text)known.push({text,rect:translate(note.rect,{x:-scope.x,y:-scope.y})});
-        chars-=text.length;
+        const rect=translate(note.rect,{x:-scope.x,y:-scope.y});
+        if(text&&known.length<24&&!known.some(n=>n.text===text&&sameRect(n.rect,rect))){
+          known.push({text,rect});chars-=text.length;
+        }
+      };
+      for(const note of notes.filter(n=>contains(scope,n.rect)).sort((a,b)=>a.rect.y-b.rect.y||a.rect.x-b.rect.x)){
+        remember(note);
         if(known.length>=24||chars<=0)break;
       }
-      return {scope,image,imageWidth,imageHeight,notes:known,revision:drawingRevision};
+      // A draft label is useful evidence only when no later command may cover it.
+      if(plan&&known.length<24&&chars>0)for(const [i,entry] of plan.entries.entries()){
+        if(entry.note&&!plan.entries.slice(i+1).some(later=>overlaps(later.touched,entry.note!.rect)))remember(entry.note);
+        if(known.length>=24||chars<=0)break;
+      }
+      return {scope:{...scope},image,imageWidth,imageHeight,notes:known,revision:drawingRevision};
     } catch {return null;}
+  }
+  export function captureDrawingDraft(frame:DrawingFrame,commands:DrawCommand[]):DrawingFrame|null{
+    if(!frameCurrent(frame)||!Array.isArray(commands))return null;
+    if(commands.length===0)return snapshotDrawingScope(frame.scope);
+    const plan=prepareAgentPlan(frame,commands);
+    return plan?snapshotDrawingScope(plan.scope,plan):null;
   }
   function prepareAgentPlan(frame:DrawingFrame,commands:DrawCommand[]){
     if(!frameCurrent(frame))return null;

@@ -15,6 +15,7 @@ export interface PaintApi {
   redo(): void;
   selectionPNG(): string;
   captureDrawing(scope:'selection'|'viewport',detail?:DrawingDetail): DrawingFrame|null;
+  captureDrawingDraft(frame:DrawingFrame,commands:DrawCommand[]): DrawingFrame|null;
   previewDrawing(frame:DrawingFrame,commands:DrawCommand[]): boolean;
   clearDrawingPreview(): void;
   applyDrawing(frame:DrawingFrame,commands:DrawCommand[]): boolean;

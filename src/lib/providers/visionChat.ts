@@ -27,7 +27,7 @@ async function boundedText(response:Response,maxBytes:number,limitMessage:string
 
 // One scoped image and optional text, shared by all OpenAI-compatible vision features.
 export async function visionChat(settings:VisionSettings, image:string, rules:string, data:string,
-  signal:AbortSignal, send=fetch, action='识别', onUpdate?:(text:string)=>void):Promise<string> {
+  signal:AbortSignal, send=fetch, action='识别', onUpdate?:(text:string)=>void,outputTokens:4500|8192=4500):Promise<string> {
   if (!/^data:image\/(?:png|jpeg|webp);base64,[A-Za-z\d+/=]+$/.test(image) || image.length > 8_000_000) {
     throw Error('无法发送选区，请缩小选区再试。')
   }
@@ -42,7 +42,7 @@ export async function visionChat(settings:VisionSettings, image:string, rules:st
   ]
   let stream=!!onUpdate, limit:'max_tokens'|'max_completion_tokens'='max_tokens'
   function request(){
-    const body=JSON.stringify({model:settings.model.trim(),[limit]:4500,messages,...(stream?{stream:true}:{})})
+    const body=JSON.stringify({model:settings.model.trim(),[limit]:outputTokens,messages,...(stream?{stream:true}:{})})
     return requestProvider(settings,'chat/completions',signal,body,send,stream)
   }
 
@@ -69,9 +69,9 @@ export async function visionChat(settings:VisionSettings, image:string, rules:st
   let body: Record<string, unknown>
   try { body = record(JSON.parse(text)) } catch { throw Error(`无法读取${action}结果，请重试。`) }
   const choice=Array.isArray(body.choices)?record(body.choices[0]):{}
-  requireComplete(choice.finish_reason)
   const dataText=completionText(record(choice.message).content)
+  if(dataText.trim())onUpdate?.(dataText)
+  requireComplete(choice.finish_reason)
   if (!dataText.trim()) throw Error(`没有收到${action}结果，请重试。`)
-  onUpdate?.(dataText)
   return dataText
 }

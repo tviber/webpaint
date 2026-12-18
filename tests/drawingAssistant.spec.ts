@@ -349,3 +349,57 @@ test('a prose-only model result stays visible and cannot create a draft',async({
   await expect(page.getByRole('alert')).toContainText('没有返回可用的画图指令')
   await expect(page.getByRole('button',{name:'应用到画布'})).toHaveCount(0)
 })
+
+test('automatically recovers from length, refreshes context from the private draft, and keeps a scrollable history',async({page})=>{
+  const calls:Array<{max_tokens:number;context:{recovery?:string;imageContainsDraft:boolean}}>=[]
+  let release!:()=>void
+  const held=new Promise<void>(resolve=>{release=resolve})
+  let draftPixel:number[]|undefined
+  const longReply=Array.from({length:24},(_,i)=>`第 ${i+1} 条公开进度：先看框的位置，再接上连线。`).join('\n')
+  await page.route(endpoint,async route=>{
+    if(route.request().method()==='OPTIONS')return route.fulfill({status:204,headers:cors})
+    const request=route.request().postDataJSON(),parts=request.messages[1].content
+    const context=JSON.parse(parts[1].text).context
+    calls.push({max_tokens:request.max_tokens,context})
+    if(calls.length===1)return route.fulfill({headers:cors,json:{choices:[{
+      finish_reason:'length',message:{content:'先规划框和连线。\n{"commands":['},
+    }]}})
+    if(calls.length===2)return route.fulfill({headers:cors,json:{choices:[{message:{content:
+      longReply+'\n'+JSON.stringify({description:'第一个框已预览',commands:[command],next:'加一条连线'}),
+    }}]}})
+    draftPixel=await page.evaluate(async url=>{
+      const image=new Image();image.src=url;await image.decode()
+      const canvas=document.createElement('canvas');canvas.width=image.width;canvas.height=image.height
+      const ctx=canvas.getContext('2d')!;ctx.drawImage(image,0,0)
+      return [...ctx.getImageData(Math.floor(canvas.width*.72),Math.floor(canvas.height*.68),1,1).data]
+    },parts[0].image_url.url)
+    await held
+    return route.fulfill({headers:cors,json:{choices:[{message:{content:'再加上连线。\n'+JSON.stringify({
+      description:'图已准备好',commands:[{kind:'line',x1:200,y1:520,x2:450,y2:520}],
+    })}}]}})
+  })
+  await open(page)
+  const before=await snapshot(page)
+  await submit(page)
+  const log=page.getByRole('log',{name:'绘图步骤'})
+  await expect(log.getByText('先规划框和连线。',{exact:true})).toBeVisible()
+  await expect(log.getByText('第 2 / 4 轮 · 上一批未写完，改为更小的一步')).toBeAttached()
+  await expect.poll(()=>draftPixel).toEqual([202,48,74,255])
+  await expect(log.getByText(/第 3 \/ 4 轮/)).toBeAttached()
+  expect(calls.map(r=>r.max_tokens)).toEqual([4500,8192,4500])
+  expect(calls[1].context.recovery).toContain('该批未画')
+  expect(calls[2].context.imageContainsDraft).toBe(true)
+  expect(await snapshot(page)).toBe(before)
+  expect(await log.evaluate(el=>el.scrollHeight>el.clientHeight)).toBe(true)
+  await log.evaluate(el=>el.scrollTop=0)
+  await expect.poll(()=>log.evaluate(el=>el.scrollTop)).toBe(0)
+  release()
+  await expect(page.getByRole('button',{name:'应用到画布'})).toBeVisible()
+  await expect(log.getByText('再加上连线。',{exact:true})).toBeAttached()
+  expect(await log.evaluate(el=>el.scrollTop)).toBe(0)
+  await page.getByRole('button',{name:'应用到画布'}).click()
+  await expect(log.getByText('先规划框和连线。',{exact:true})).toBeAttached()
+  expect(await snapshot(page)).not.toBe(before)
+  await page.getByRole('button',{name:'撤销',exact:true}).click()
+  expect(await snapshot(page)).toBe(before)
+})

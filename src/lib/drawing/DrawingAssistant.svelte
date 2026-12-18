@@ -6,8 +6,8 @@
   import {providerBase} from '../providers/transport'
   import {defaultVision,resolveVision,visualModelChoices,type ProviderState} from '../providers/settings'
   import {contains} from '../paint/geometry'
-  import type {DrawingFrame,PaintApi,Rect} from '../paint/types'
-  import {instructionLimit,requestDrawing,type DrawingResult} from './agent'
+  import type {DrawCommand,DrawingFrame,PaintApi,Rect} from '../paint/types'
+  import {drawingRoundLimit,instructionLimit,requestDrawing,type DrawingResult,type DrawingStep} from './agent'
 
   let {paint,providers,modelChoice=$bindable(''),revision,selection,color,width,onsettings,onclose}: {
     paint?:PaintApi; providers:ProviderState; modelChoice?:string;
@@ -33,7 +33,14 @@
   })
   let instruction=$state('')
   let progress=$state('')
-  let liveReply=$state('')
+  let steps=$state<Array<{round:number;label:string;text:string}>>([])
+  let logBox=$state<HTMLElement>()
+  let followLog=true
+  let completedCount=$state(0)
+  const stepLabels:Record<DrawingStep['kind'],string>={
+    start:'准备画图',continue:'继续下一批',inspect:'查看局部',recover:'上一批未写完，改为更小的一步',
+  }
+  const latestReply=$derived(steps.at(-1)?.text??'')
   let replyBox=$state<HTMLElement>()
   let reviewBox=$state<HTMLElement>()
   let seconds=$state(0)
@@ -97,7 +104,7 @@
     baseRevision=undefined
     chosenSelection=null
     progress=''
-    liveReply=''
+    completedCount=0
   }
   function cancel(){
     clearPlan()
@@ -112,6 +119,10 @@
       panel.scrollTop+=Math.min(target.bottom-viewport.bottom+8,Math.max(0,target.top-viewport.top-8))
     }
   }
+  function followUpdates(){
+    if(!followLog)return
+    void tick().then(()=>{if(followLog&&logBox)logBox.scrollTop=logBox.scrollHeight})
+  }
   async function send(){
     if(!paint||!provider||pending||!host||!instruction.trim())return
     const editor=paint
@@ -119,6 +130,8 @@
     const text=instruction.trim()
     clearPlan()
     error=notice=''
+    steps=[]
+    followLog=true
     let frame
     try {frame=editor.captureDrawing(range)}
     catch {error='无法截取这个范围，请缩小范围再试。';return}
@@ -129,7 +142,8 @@
     const selectionStillCurrent=()=>!chosenSelection||sameArea(chosenSelection,editor.state().selection)
     controller=new AbortController()
     const active=controller,id=serial
-    const timeout=setTimeout(()=>active.abort(),50_000)
+    const timeout=setTimeout(()=>active.abort(),125_000)
+    let drafted:DrawCommand[]=[]
     pending=true
     seconds=0
     const started=Date.now()
@@ -140,8 +154,27 @@
       const last=lastApplied && lastApplied.revision===frame.revision && contains(frame.scope,lastApplied.scope)?lastApplied:undefined
       const result=await requestDrawing({instruction:text,frame,provider,style:{color,width},signal:active.signal,
         captureDetail:region=>selectionStillCurrent()?editor.captureDrawing(range,{frame,region}):null,
-        lastApplied:last,onReply:text=>{if(id===serial)liveReply=text},
-        onInspect:()=>{if(id===serial)progress='正在看局部细节…'},
+        captureDraft:commands=>selectionStillCurrent()?editor.captureDrawingDraft(frame,commands):null,
+        lastApplied:last,
+        onStep:step=>{
+          if(id!==serial)return
+          progress=step.kind==='start'?'正在准备画图方案…':step.kind==='inspect'?'正在看局部细节…':
+            step.kind==='recover'?'正在自动重试更小的一步…':'正在继续绘制…'
+          steps.push({round:step.round,label:stepLabels[step.kind],text:''})
+          followUpdates()
+        },
+        onReply:text=>{
+          const step=steps.at(-1)
+          if(id!==serial||!step||step.text===text)return
+          step.text=text
+          followUpdates()
+        },
+        onBatch:commands=>{
+          if(id!==serial||!selectionStillCurrent()||!editor.previewDrawing(frame,commands))return false
+          drafted=commands
+          completedCount=commands.length
+          return true
+        },
       })
       if(id!==serial)return
       if(!selectionStillCurrent()){clearPlan();error='选区已变更。请重新发送。';return}
@@ -157,7 +190,12 @@
       proposed={frame,result,instruction:text}
       void tick().then(()=>{if(id===serial)reveal(reviewBox)})
     }catch(cause){
-      if(id===serial)error=active.signal.aborted?'等待超时。请重试。':cause instanceof Error?cause.message:'未能生成方案。'
+      if(id===serial){
+        if(active.signal.aborted&&drafted.length&&selectionStillCurrent()&&editor.previewDrawing(frame,drafted)){
+          proposed={frame,instruction:text,result:{description:'达到本次等待上限，已保留完成的部分。',commands:drafted,incomplete:true}}
+          void tick().then(()=>{if(id===serial)reveal(reviewBox)})
+        }else error=active.signal.aborted?'本次等待已结束。请重试。':cause instanceof Error?cause.message:'未能生成方案。'
+      }
     }finally{
       clearTimeout(timeout)
       clearInterval(timer)
@@ -205,7 +243,7 @@
     {:else if modelQuery && !filtered.length}<small>没有匹配的模型。</small>{/if}
     {#if provider && host}<small class="provider">{provider.providerName} · {provider.model}</small>{/if}
     {#if provider&&host}
-      <p class="scope-note">发送所选范围的截图与文字、你的指令及上一轮摘要。不发送范围外的内容；需要时会再发送一张范围内的局部截图。</p>
+      <p class="scope-note">只发送范围内的截图、文字和必要摘要。复杂的图会分批画，最多四轮；每轮可能产生模型用量。</p>
       {#if pending}
         <Button type="button" class="plain" onclick={cancel}>取消</Button>
       {:else if !proposed}
@@ -216,17 +254,27 @@
     {/if}
   </form>
 
-  {#if pending||liveReply}
+  {#if pending||steps.length}
     <section class="reply" aria-label="模型回复" bind:this={replyBox}>
       <div class="reply-heading"><strong>模型回复</strong>{#if pending}<span aria-hidden="true">{seconds} 秒</span>{/if}</div>
       {#if pending}<p class="drawing-progress" role="status">{progress}</p>{/if}
-      {#if liveReply}<p class="reply-text">{liveReply}</p>{/if}
+      {#if pending && completedCount}<small>已预览 {completedCount} 笔，尚未应用。</small>{/if}
+      <!-- svelte-ignore a11y_no_noninteractive_tabindex (Allow keyboard scrolling of the bounded log.) -->
+      <div class="step-log" role="log" aria-label="绘图步骤" tabindex="0" bind:this={logBox}
+        onscroll={()=>{if(logBox)followLog=logBox.scrollHeight-logBox.scrollTop-logBox.clientHeight<28}}>
+        {#each steps as step (step.round)}
+          <article class="reply-step">
+            <small>第 {step.round} / {drawingRoundLimit} 轮 · {step.label}</small>
+            {#if step.text}<p class="reply-text">{step.text}</p>{/if}
+          </article>
+        {/each}
+      </div>
     </section>
   {/if}
   {#if proposed}
     <section class="review" aria-label="画图方案" bind:this={reviewBox}>
-      <div class="review-title"><ScanLine size={15}/><strong>画布预览</strong><small>{proposed.result.commands.length} 笔</small></div>
-      {#if proposed.result.description && proposed.result.description!==liveReply}<p>{proposed.result.description}</p>{/if}
+      <div class="review-title"><ScanLine size={15}/><strong>{proposed.result.incomplete?'部分草稿':'画布预览'}</strong><small>{proposed.result.commands.length} 笔</small></div>
+      {#if proposed.result.description && proposed.result.description!==latestReply}<p>{proposed.result.description}</p>{/if}
       <small>发送范围：{proposed.frame.scope.width} × {proposed.frame.scope.height} px</small>
       <div class="review-actions">
         <Button class="primary" onclick={apply}><Check size={15}/>应用到画布</Button>
@@ -259,7 +307,10 @@
   .reply-heading { display:flex; justify-content:space-between; gap:8px; }
   .reply-heading span,.drawing-progress { color:#465671; }
   .drawing-progress,.reply-text { margin:6px 0 0; }
-  .reply-text { white-space:pre-wrap; max-block-size:140px; overflow:auto; }
+  .step-log { max-block-size:min(40dvh,340px); overflow-y:auto; overscroll-behavior:contain; }
+  .reply-step { padding:6px 2px; }
+  .reply-step + .reply-step { border-top:1px solid var(--line); }
+  .reply-text { white-space:pre-wrap; }
   .error { color:#962a36; background:#fff2f1; border-color:#f5d4d7; }
   .assistant :global(.dismiss) { border-color:transparent; }
   .assistant :global(.send) { width:100%; white-space:normal; overflow-wrap:anywhere; }

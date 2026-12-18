@@ -7,14 +7,16 @@ export function publicText(raw:string):string {
     text.slice(0,tail.index):text
 }
 
+export class IncompleteDrawing extends Error {}
+
 export function drawingUpdate(raw:string):string {
   const visible=publicText(raw)
   const prefix=visible.split(/\s*(?:`{3}|\{)/u,1)[0].replace(/`+$/,'').trim()
-  if(prefix)return prefix.slice(0,600)
+  if(prefix)return prefix.slice(0,2400)
   // Models that go directly to JSON can still show the public description early.
   const description=visible.match(/\{\s*"description"\s*:\s*("(?:[^"\\]|\\.)*")/u)?.[1]
   if(!description)return ''
-  try {return String(JSON.parse(description)).trim().slice(0,600)}catch{return ''}
+  try {return String(JSON.parse(description)).trim().slice(0,2400)}catch{return ''}
 }
 
 export function drawingObject(raw:string):Record<string,unknown>{
@@ -51,7 +53,7 @@ export function drawingObject(raw:string):Record<string,unknown>{
     start=-1
   }
   if(result.length!==1){
-    if(depth>0)throw Error('画图方案没有写完。请缩小范围，或把绘图要求分成几步。')
+    if(depth>0)throw new IncompleteDrawing('画图方案没有写完。请缩小范围，或把绘图要求分成几步。')
     throw Error(result.length?'模型返回了多个画图方案，未改动画布。请一次描述一个任务。':
       '模型没有返回可用的画图指令。可查看上面的回复，再试一次或换个视觉模型。')
   }

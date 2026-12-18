@@ -11,8 +11,10 @@ export function completionText(value:unknown):string {
   }).join('')
 }
 
+export class VisionOutputLimit extends Error {}
+
 export function requireComplete(reason:unknown):void{
-  if(reason==='length')throw Error('模型输出没有写完。请缩小范围，或把绘图要求分成几步。')
+  if(reason==='length')throw new VisionOutputLimit('模型输出没有写完。请缩小范围，或把绘图要求分成几步。')
   if(reason==='content_filter')throw Error('服务商没有返回可用内容。请修改要求后重试。')
 }
 
@@ -33,15 +35,16 @@ export async function readVisionStream(response:Response,signal:AbortSignal,onUp
     if(event.error)throw Error('服务商中断了回复。请重试。')
     if(!Array.isArray(event.choices)||!event.choices.length)return
     const choice=record(event.choices[0])
-    requireComplete(choice.finish_reason)
     if(choice.finish_reason==='stop')finished=true
     const delta=record(choice.delta)
     // Only the model's shared public answer, never vendor reasoning_content.
     const text=completionText(delta.content)
-    if(!text)return
-    answer+=text
-    if(answer.length>32_000)throw Error('模型回复太长，请把绘图要求分成几步。')
-    onUpdate(answer)
+    if(text){
+      answer+=text
+      if(answer.length>32_000)throw new VisionOutputLimit('模型回复没能在当前长度内完成。')
+      onUpdate(answer)
+    }
+    requireComplete(choice.finish_reason)
   }
   function line(raw:string){
     const value=raw.endsWith('\r')?raw.slice(0,-1):raw
