@@ -1,12 +1,12 @@
 import type { SavedTile } from './sparseRaster.ts'
-import type { Rect } from './types.ts'
+import type { Rect, RegionNote } from './types.ts'
 
 export type LocalDocument = {
   version: 1
   area: Rect
   paper: string | null
   selection: Rect | null
-  notes: Array<{rect:Rect;text:string}>
+  notes: RegionNote[]
   tiles: SavedTile[]
 }
 

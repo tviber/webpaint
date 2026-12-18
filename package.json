@@ -11,7 +11,7 @@
     "preview": "vite preview",
     "check": "svelte-check --tsconfig ./tsconfig.json",
     "build": "npm run check && vite build",
-    "test": "node --experimental-strip-types --test src/lib/formalize/*.test.ts src/lib/paint/*.test.ts",
+    "test": "node --experimental-strip-types --test src/lib/formalize/*.test.ts src/lib/paint/*.test.ts src/lib/providers/*.test.ts",
     "test:e2e": "playwright test"
   },
   "dependencies": {

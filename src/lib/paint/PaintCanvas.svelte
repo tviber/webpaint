@@ -4,8 +4,9 @@
   import { encodeCanvas, floodFill, makeCanvas } from './raster';
   import { readLocalDocument, saveLocalDocument } from './documentStorage';
   import CanvasTextEditor from './CanvasTextEditor.svelte';
+  import { clipboardImageType, encodeRegionMetadata, readRegionMetadata, regionClipboardType, type RegionMetadata } from './regionClipboard';
   import { SparseRaster, canFlattenRaster } from './sparseRaster';
-  import type { PaintState, Point, Rect, Tool } from './types';
+  import type { PaintState, Point, Rect, RegionNote, Tool } from './types';
 
   let { tool='brush', foreground='#181a23', background='#ffffff', size=3, filled=false, zoom=1,
     onchange, onpick, onerror }: {
@@ -14,8 +15,7 @@
     onerror?: (message:string)=>void;
   } = $props();
 
-  type Note = { rect:Rect; text:string };
-  type Frame = { raster:SparseRaster; area:Rect; paper:string|null; notes:Note[] };
+  type Frame = { raster:SparseRaster; area:Rect; paper:string|null; notes:RegionNote[] };
   type SelectionTransform = { source:Rect; destination:Rect } & (
     {kind:'move';pixels:SparseRaster} | {kind:'scale';anchor:ResizeAnchor;image:HTMLCanvasElement});
   const handles = [
@@ -46,9 +46,9 @@
   let selection=$state<Rect|null>(null);
   let transformPreview=$state<Rect|null>(null);
   let handleRect=$derived(transformPreview??selection);
-  let notes:Note[]=[];
+  let notes:RegionNote[]=[];
   let previous:Frame[]=[], future:Frame[]=[];
-  let internal:{image:HTMLCanvasElement; inSystem:boolean}|null=null;
+  let internal:{image:HTMLCanvasElement; notes:RegionNote[]; inSystem:boolean}|null=null;
   let gesture:Gesture|null=null;
   const shapes:Tool[]=['line','rect','ellipse','triangle','arrow'];
   const pen:Tool[]=['brush','pencil','eraser'];
@@ -555,10 +555,14 @@
     if(!canFlattenRaster(selection)){onerror?.('选区太大，请缩小后再试。');return '';}
     return imageAt(selection).toDataURL('image/png');
   }
-  export function selectionText():string{
-    if(!selection)return '';
+  export function selectionNotes():RegionNote[]{
+    if(!selection)return [];
     const r=selection;
-    return notes.filter(n=>contains(r,n.rect)).sort((a,b)=>a.rect.y-b.rect.y||a.rect.x-b.rect.x).map(n=>n.text).join('\n');
+    return notes.filter(n=>contains(r,n.rect)).sort((a,b)=>a.rect.y-b.rect.y||a.rect.x-b.rect.x)
+      .map(n=>({text:n.text,rect:translate(n.rect,{x:-r.x,y:-r.y})}));
+  }
+  export function selectionText():string{
+    return selectionNotes().map(n=>n.text).join('\n');
   }
   export function selectAll(){stopGesture();selection=artBounds();update();}
   function deselect(){if(selection){selection=null;update();}}
@@ -581,17 +585,26 @@
   export async function copy(remove=false){
     if(!selection)return;
     if(!canFlattenRaster(selection)){onerror?.('选区太大，请缩小后再复制。');return;}
-    const entry={image:imageAt(selection),inSystem:false};
+    const entry={image:imageAt(selection),notes:selectionNotes(),inSystem:false};
     internal=entry;
     if(remove)deleteSelection();
     if(!navigator.clipboard?.write||typeof ClipboardItem==='undefined')return;
+    const png=encodeCanvas(entry.image);
     try {
-      await navigator.clipboard.write([new ClipboardItem({'image/png':encodeCanvas(entry.image)})]);
+      const metadata=encodeRegionMetadata({width:entry.image.width,height:entry.image.height,notes:entry.notes});
+      if(metadata&&ClipboardItem.supports?.(regionClipboardType)!==false){
+        try {
+          await navigator.clipboard.write([new ClipboardItem({'image/png':png,[regionClipboardType]:metadata})]);
+          entry.inSystem=true;
+          return;
+        } catch { /* Some browsers do not support custom clipboard formats. */ }
+      }
+      await navigator.clipboard.write([new ClipboardItem({'image/png':png})]);
       entry.inSystem=true;
     } catch { /* Paste can still use the canvas copy. */ }
   }
   export function cut(){return copy(true);}
-  function stamp(image:CanvasImageSource,w:number,h:number,atOrigin=false){
+  function stamp(image:CanvasImageSource,w:number,h:number,atOrigin=false,copied:RegionNote[]=[]){
     operation(()=>{
       const scale=Math.min(1,width/w,height/h),dw=Math.max(1,Math.round(w*scale)),dh=Math.max(1,Math.round(h*scale));
       const r={
@@ -599,29 +612,57 @@
         y:atOrigin?originY:limit(selection?.y??originY+12,originY,originY+height-dh),
         width:dw,height:dh,
       };
-      raster.draw(r,ctx=>ctx.drawImage(image,r.x,r.y,dw,dh));forgetWithin(r);selection=r;
+      raster.draw(r,ctx=>ctx.drawImage(image,r.x,r.y,dw,dh));
+      forgetWithin(r);
+      const source={x:0,y:0,width:w,height:h};
+      for(const note of copied)notes.push({text:note.text,rect:remapRect(note.rect,source,r)});
+      selection=r;
     });
   }
   export function pasteLocal(onlyUnsynced=false){
     if(!internal||(onlyUnsynced&&internal.inSystem))return false;
-    const {image}=internal;
-    stamp(image,image.width,image.height,true);
+    const {image,notes:copied}=internal;
+    stamp(image,image.width,image.height,true,copied);
     return true;
   }
-  export async function pasteImage(file:Blob){
-    await decodeImage(file,bitmap=>{commitText();stamp(bitmap,bitmap.width,bitmap.height,true);});
+  async function stampClipboardImage(file:Blob,metadata:RegionMetadata|null=null){
+    await decodeImage(file,bitmap=>{
+      commitText();
+      const copied=metadata?.width===bitmap.width&&metadata.height===bitmap.height?metadata.notes:[];
+      stamp(bitmap,bitmap.width,bitmap.height,true,copied);
+    });
+  }
+  export async function pasteImage(file:Blob,fromClipboard=false){
+    let metadata:RegionMetadata|null=null;
+    if(fromClipboard&&file.size<=48*1024*1024&&navigator.clipboard?.read){
+      try {
+        for(const item of await navigator.clipboard.read()){
+          const type=clipboardImageType(item);
+          if(!type||!item.types.includes(regionClipboardType))continue;
+          const image=await item.getType(type);
+          if(image.type!==file.type||image.size!==file.size)continue;
+          const [expected,actual]=await Promise.all([file.arrayBuffer(),image.arrayBuffer()]);
+          const bytes=new Uint8Array(actual);
+          if(new Uint8Array(expected).every((byte,i)=>byte===bytes[i])){
+            metadata=await readRegionMetadata(item);break;
+          }
+        }
+      } catch { /* The browser event already supplied the image. */ }
+    }
+    await stampClipboardImage(file,metadata);
   }
   export async function paste(){
     commitText();
     if(pasteLocal(true))return true;
     if(navigator.clipboard?.read){
-      try {
-        for(const item of await navigator.clipboard.read()){
-          const type=item.types.find(t=>['image/png','image/jpeg','image/webp'].includes(t));
-          if(type){await pasteImage(await item.getType(type));return true;}
-        }
-        return false;
-      } catch { /* Use the in-app clipboard if permission was denied. */ }
+      let items:ClipboardItem[];
+      try {items=await navigator.clipboard.read();}
+      catch {return pasteLocal();}
+      for(const item of items){
+        const type=clipboardImageType(item);
+        if(type){await stampClipboardImage(await item.getType(type),await readRegionMetadata(item));return true;}
+      }
+      return false;
     }
     return pasteLocal();
   }
@@ -643,10 +684,7 @@
       const next=new SparseRaster();
       if(image){
         next.draw(newArea,ctx=>{ctx.imageSmoothingEnabled=false;ctx.drawImage(image,old.x,old.y,w,h);});
-        notes=notes.map(n=>({...n,rect:{
-          x:old.x+Math.round((n.rect.x-old.x)*w/old.width),y:old.y+Math.round((n.rect.y-old.y)*h/old.height),
-          width:Math.ceil(n.rect.width*w/old.width),height:Math.ceil(n.rect.height*h/old.height),
-        }}));
+        notes=notes.map(n=>({text:n.text,rect:remapRect(n.rect,old,newArea)}));
       }else{
         const cut=intersect(old,newArea);
         next.blit(raster,cut,{x:cut.x,y:cut.y});
@@ -656,11 +694,26 @@
     });
   }
   function transformImage(transform:(ctx:CanvasRenderingContext2D,w:number,h:number)=>void,w=width,h=height){
-    if(!canFlattenRaster(artBounds())){onerror?.('画布太大，请先裁剪再变换。');return;}
-    const source=imageAt(artBounds()),c=makeCanvas(w,h);
+    const old=artBounds();
+    if(!canFlattenRaster(old)){onerror?.('画布太大，请先裁剪再变换。');return;}
+    const source=imageAt(old),c=makeCanvas(w,h);
     const ctx=c.getContext('2d')!;
-    transform(ctx,w,h);ctx.drawImage(source,0,0);
-    operation(()=>{replaceWithImage(c,w,h);selection=null;notes=[];});
+    transform(ctx,w,h);
+    const matrix=ctx.getTransform();
+    ctx.drawImage(source,0,0);
+    const remap=(note:RegionNote):RegionNote=>{
+      const {x,y,width,height}=translate(note.rect,{x:-old.x,y:-old.y});
+      const topLeft=matrix.transformPoint({x,y});
+      const opposite=matrix.transformPoint({x:x+width,y:y+height});
+      return {text:note.text,rect:bounds(
+        {x:Math.round(topLeft.x),y:Math.round(topLeft.y)},
+        {x:Math.round(opposite.x),y:Math.round(opposite.y)},
+      )};
+    };
+    operation(()=>{
+      replaceWithImage(c,w,h);selection=null;
+      notes=notes.map(remap).filter(n=>contains(artBounds(),n.rect));
+    });
   }
   export function rotate(degrees:90|-90|180){
     commitText();

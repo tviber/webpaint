@@ -13,7 +13,7 @@ async function useExample(page: Page) {
   await page.getByRole('button',{name:'载入示例'}).click()
   await page.getByText('勾股定理示例',{exact:true}).waitFor()
   await drag(page,[.073,.10],[.88,.87])
-  await page.getByRole('button',{name:'选区转题卡'}).click()
+  await page.getByRole('button',{name:'选区识别'}).click()
   await expect(page.getByAltText('画布选区')).toBeVisible()
 }
 
@@ -62,37 +62,81 @@ test('typed example is locally formalized, redraws and persists its card', async
   await expect(page.getByText('直角三角形',{exact:true})).toBeVisible()
 })
 
-test('vision request waits for explicit send and includes only the selected image', async ({page}) => {
-  let posts=0
-  await page.route('https://vision.example/v1/chat/completions',async route => {
-    const headers={'access-control-allow-origin':'*','access-control-allow-headers':'authorization,content-type'}
-    if(route.request().method()==='OPTIONS') return route.fulfill({status:204,headers})
+test('saved vision provider receives just the selected image and its known local text on explicit send', async ({page}) => {
+  let posts=0, lists=0
+  const headers={'access-control-allow-origin':'*','access-control-allow-headers':'authorization,content-type'}
+  await page.route('https://vision.example/v1/models',async route=>{
+    if(route.request().method()==='OPTIONS')return route.fulfill({status:204,headers})
+    lists++
+    await route.fulfill({headers,json:{data:[
+      {id:'plain-chat',input_modalities:['text']},
+      {id:'mock-vision',input_modalities:['text','image']},
+    ]}})
+  })
+  await page.route('https://vision.example/v1/chat/completions',async route=>{
+    if(route.request().method()==='OPTIONS')return route.fulfill({status:204,headers})
     posts++
+    expect(route.request().headers().authorization).toBe('Bearer fixture-only')
     const body=route.request().postDataJSON()
+    expect(body.model).toBe('mock-vision')
     expect(body.messages).toHaveLength(2)
-    expect(body.messages[1].content).toHaveLength(1)
-    expect(body.messages[1].content[0].type).toBe('image_url')
-    const expected = await page.getByAltText('画布选区').getAttribute('src')
-    expect(body.messages[1].content[0].image_url.url).toBe(expected)
-    await route.fulfill({headers,json:{choices:[{message:{content:JSON.stringify({title:'回归题卡',question:'只发送选区验证',triangle:null})}}]}})
+    const [image,evidence]=body.messages[1].content
+    expect(image.type).toBe('image_url')
+    expect(image.image_url.url).toBe(await page.getByAltText('画布选区').getAttribute('src'))
+    expect(evidence.type).toBe('text')
+    const scene=JSON.parse(evidence.text)
+    expect(scene.canvasText).toEqual([{text:'[1,4]',rect:expect.objectContaining({x:expect.any(Number),y:expect.any(Number)})}])
+    const intervals=['[1,4]','[1,2]','[3,4]','[1,1]','[2,2]','[3,3]','[4,4]']
+    const diagram={nodes:intervals.map((label,i)=>({id:`n${i}`,label,shape:'box',bounds:{x:30+(i%3)*260,y:40+i*130,width:150,height:85}})),
+      edges:[[0,1],[0,2],[1,3],[1,4],[2,5],[2,6]].map(([a,b])=>({from:`n${a}`,to:`n${b}`,arrow:false}))}
+    await route.fulfill({headers,json:{choices:[{message:{content:JSON.stringify({title:'区间树',transcription:intervals.join(' '),diagram})}}]}})
   })
   await page.goto('/')
-  await useExample(page)
-  await page.getByText('识别图片',{exact:true}).click()
-  await page.getByLabel('API 地址').fill('https://vision.example/v1')
-  await page.getByLabel('视觉模型 ID',{exact:true}).fill('mock-vision')
-  await page.getByLabel('API Key').fill('fixture-only')
+  await page.getByRole('button',{name:'打开模型设置'}).click()
+  await page.getByText('服务商名称',{exact:true}).locator('..').locator('input').fill('测试服务商')
+  await page.getByText('API 地址',{exact:true}).locator('..').locator('input').fill('https://vision.example/v1')
+  await page.getByText('API Key',{exact:true}).locator('..').locator('input').fill('fixture-only')
+  await page.getByRole('button',{name:'保存服务商'}).click()
+  await page.getByRole('button',{name:'获取模型'}).click()
+  await expect(page.getByRole('checkbox',{name:'mock-vision 支持图片'})).toHaveAttribute('aria-checked','true')
+  await expect(page.getByRole('checkbox',{name:'plain-chat 支持图片'})).toHaveAttribute('aria-checked','false')
+  await page.getByRole('button',{name:'全选',exact:true}).click()
+  await expect(page.getByRole('button',{name:'设 plain-chat 为默认模型'})).toBeDisabled()
+  await page.getByRole('button',{name:'设 mock-vision 为默认模型'}).click()
+  await page.getByRole('button',{name:'关闭模型设置'}).click()
+  expect(lists).toBe(1)
   expect(posts).toBe(0)
-  await page.getByRole('button',{name:/发送选区到/}).click()
-  await expect(page.getByLabel('题干',{exact:true})).toHaveValue('只发送选区验证')
+  expect(await page.evaluate(()=>JSON.stringify(localStorage))).not.toContain('fixture-only')
+
+  await page.reload()
+  await expect(page.locator('.app')).toHaveAttribute('aria-busy','false')
+  const art=page.getByLabel('画布工具',{exact:true})
+  await page.keyboard.press('t')
+  await art.click({position:{x:140,y:140}})
+  await page.getByRole('textbox',{name:'画布文字'}).fill('[1,4]')
+  await page.keyboard.press('Control+Enter')
+  await page.keyboard.press('t')
+  await art.click({position:{x:400,y:300}})
+  await page.getByRole('textbox',{name:'画布文字'}).fill('不要随选区发送')
+  await page.keyboard.press('Control+Enter')
+  await page.keyboard.press('s')
+  await drag(page,[100/960,100/600],[300/960,270/600])
+  await page.getByRole('button',{name:'选区识别'}).click()
+  await expect(page.getByLabel('题干',{exact:true})).toHaveValue('')
+  expect(posts).toBe(0)
+  await page.getByRole('button',{name:/发送到 vision.example 并识别/}).click()
+  await expect(page.getByText('7 节点 · 6 连线',{exact:true})).toBeVisible()
+  await expect(page.getByLabel('题干',{exact:true})).toHaveValue('')
+  await page.getByText('编辑节点文字',{exact:true}).click()
+  await page.getByLabel('节点 1',{exact:true}).fill('总区间')
+  await expect(page.getByRole('img',{name:'识别结构预览'}).getByText('总区间',{exact:true})).toBeVisible()
   expect(posts).toBe(1)
-  expect(await page.evaluate(()=> JSON.stringify(localStorage))).not.toContain('fixture-only')
 })
 
 test('phone layout keeps editing and formalization controls reachable', async ({page}) => {
   await page.setViewportSize({width:390,height:844})
   await page.goto('/')
-  await expect(page.getByRole('button',{name:'选区转题卡'})).toBeVisible()
+  await expect(page.getByRole('button',{name:'选区识别'})).toBeVisible()
   await expect(page.getByRole('button',{name:'载入示例'})).toBeVisible()
   await expect(page.getByLabel('画布内容',{exact:true})).toBeVisible()
   expect(await page.evaluate(()=>document.documentElement.scrollWidth)).toBe(390)
@@ -601,4 +645,32 @@ test('at zoom an edge resize cancels cleanly, then changes only the dragged axis
   await expect(page.locator('.selection-status')).toHaveText('选区 88 × 36')
   await page.reload()
   await expect(page.locator('.selection-status')).toHaveText('选区 88 × 36')
+})
+
+test('saved card images never inherit notes from a different selection and recognition does not overwrite the draft',async ({page})=>{
+  const savedImage='data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a4a0AAAAASUVORK5CYII='
+  await page.addInitScript(({image})=>{
+    localStorage.setItem('webpaint:providers:1',JSON.stringify({
+      providers:[{id:'test',name:'测试',base:'https://vision.example/v1',models:[{id:'vision',vision:true,enabled:true}]}],
+      defaultModel:{providerId:'test',modelId:'vision'},
+    }))
+    localStorage.setItem('webpaint.problem-cards.v1',JSON.stringify([{
+      id:'saved',createdAt:1,revisedAt:1,image,draft:{title:'题库旧图',question:'旧题干不能被自动覆盖',givens:'',target:'',answer:'',reasoning:'',triangle:null,provenance:'手动'},
+    }]))
+  },{image:savedImage})
+  await page.route('https://vision.example/v1/chat/completions',async route=>{
+    const headers={'access-control-allow-origin':'*','access-control-allow-headers':'content-type'}
+    if(route.request().method()==='OPTIONS')return route.fulfill({status:204,headers})
+    expect(route.request().postDataJSON().messages[1].content).toEqual([{type:'image_url',image_url:{url:savedImage}}])
+    await route.fulfill({headers,json:{choices:[{message:{content:'{"question":"模型的新题干。"}'}}]}})
+  })
+  await page.goto('/')
+  await useExample(page)
+  await page.getByRole('tab',{name:/已保存/}).click()
+  await page.getByRole('button',{name:/^题库旧图/}).click()
+  await page.getByRole('button',{name:/发送到 vision.example 并识别/}).click()
+  await expect(page.getByText('模型的新题干。',{exact:true})).toBeVisible()
+  await expect(page.getByLabel('题干',{exact:true})).toHaveValue('旧题干不能被自动覆盖')
+  await page.getByRole('button',{name:'填入题卡',exact:true}).click()
+  await expect(page.getByLabel('题干',{exact:true})).toHaveValue('模型的新题干。')
 })

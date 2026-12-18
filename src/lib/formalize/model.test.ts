@@ -56,3 +56,54 @@ test('explicit vision request sends the crop only, excludes credentials and reje
   assert.throws(() => visionEndpoint('http://vision.example/v1'), /HTTPS/)
   assert.throws(() => visionEndpoint('https://someone:password@vision.example/v1'), /账号密码/)
 })
+
+test('a diagram stays a diagram; validates nodes and preserves drawn connections including cycles', () => {
+  const bounds={x:35,y:45,width:110,height:90}
+  const result=parseVisionOutput(JSON.stringify({title:'流程图',transcription:'入口\n验证',diagram:{
+    nodes:[
+      {id:'a',label:'入口',shape:'box',bounds},
+      {id:'b',label:'验证',shape:'diamond',bounds:{...bounds,x:300}},
+      {id:'a',label:'重复',shape:'ellipse',bounds},
+      {id:'injected',label:'unsafe',shape:'svg',bounds},
+      {id:'out',label:'越界',shape:'box',bounds:{...bounds,x:950}},
+    ],
+    edges:[
+      {from:'a',to:'b',arrow:true},{from:'b',to:'a',arrow:true,label:'重试'},
+      {from:'a',to:'b',arrow:true},{from:'b',to:'out',arrow:true},
+    ],
+  }}))
+  assert.equal(result.question,'')
+  assert.equal(result.answer,'')
+  assert.deepEqual(result.diagram?.nodes.map(n=>n.id),['a','b'])
+  assert.deepEqual(result.diagram?.edges.map(e=>[e.from,e.to,e.label]),[['a','b',''],['b','a','重试']])
+})
+
+test('empty API key is optional and canvas evidence contains only in-crop text and coordinates', async () => {
+  const image='data:image/png;base64,iVBORw0KGgo='
+  const note={text:'[1,4]',rect:{x:6,y:12,width:20,height:10}}
+  const response=await analyzeCrop(image,{base:'https://vision.example/v1',model:'multimodal',token:''},
+    new AbortController().signal,async (_,options)=>{
+      const headers=new Headers(options?.headers)
+      assert.equal(headers.has('Authorization'),false)
+      const message=JSON.parse(String(options?.body)).messages[1]
+      assert.deepEqual(message.content.map((item:{type:string})=>item.type),['image_url','text'])
+      assert.deepEqual(JSON.parse(message.content[1].text),{imagePixels:{width:60,height:80},canvasText:[note]})
+      return Response.json({choices:[{message:{content:'{"transcription":"[1,4]"}'}}]})
+    },{width:60,height:80,notes:[note,{text:'不能发送',rect:{x:50,y:20,width:20,height:15}}]})
+  assert.equal(response.transcription,'[1,4]')
+  assert.equal(response.question,'')
+})
+
+test('retries with max_completion_tokens only on an explicit unsupported-parameter response',async()=>{
+  const calls:string[]=[]
+  const recognition=await analyzeCrop('data:image/png;base64,iVBORw0KGgo=',{base:'https://vision.example/v1',model:'vision',token:'test'},
+    new AbortController().signal,async (_url,options)=>{
+      const request=JSON.parse(String(options?.body))
+      calls.push(request.max_tokens?'old':'new')
+      if(calls.length===1)return Response.json({error:{param:'max_tokens',message:'Unsupported: use max_completion_tokens'}},{status:400})
+      assert.equal(request.max_completion_tokens,4500)
+      return Response.json({choices:[{message:{content:'{"transcription":"你好"}'}}]})
+    })
+  assert.deepEqual(calls,['old','new'])
+  assert.equal(recognition.transcription,'你好')
+})

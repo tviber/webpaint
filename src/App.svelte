@@ -2,10 +2,13 @@
   import { Button } from '@ui-sdk/svelte/button'
   import { Toolbar, ToolbarButton, ToolbarGroup } from '@ui-sdk/svelte/toolbar'
   import { Dialog, DialogBackdrop, DialogClose, DialogContent, DialogDescription, DialogTitle } from '@ui-sdk/svelte/dialog'
-  import { ArrowDownToLine, ArrowRight, BookOpen, Brush, Check, ChevronDown, Clipboard, Crop, Eraser, FileImage, FilePlus, FlipHorizontal2, FlipVertical2, FolderOpen, Hand, Image, Minus, PaintBucket, Pencil, Pipette, Plus, Redo2, RotateCcw, RotateCw, ScanLine, Scissors, Square, SquareDashed, Triangle, Type, Undo2, Circle, ZoomIn, Copy, X } from '@lucide/svelte'
+  import { ArrowDownToLine, ArrowRight, BookOpen, Brush, Check, ChevronDown, Clipboard, Crop, Eraser, FileImage, FilePlus, FlipHorizontal2, FlipVertical2, FolderOpen, Hand, Image, Minus, PaintBucket, Pencil, Pipette, Plus, Redo2, RotateCcw, RotateCw, ScanLine, Scissors, Square, SquareDashed, Triangle, Type, Undo2, Circle, ZoomIn, Copy, Settings2, X } from '@lucide/svelte'
   import PaintCanvas from './lib/paint/PaintCanvas.svelte'
   import Formalize from './lib/formalize/Formalize.svelte'
   import FieldSelect from './lib/ui/FieldSelect.svelte'
+  import ProviderSettings from './lib/providers/ProviderSettings.svelte'
+  import { defaultVision, readProviders, writeProviders, type ProviderState } from './lib/providers/settings'
+  import type { CropEvidence } from './lib/formalize/scene'
   import type { PaintApi, PaintState, Tool } from './lib/paint/types'
 
   const toolGroups = [
@@ -65,6 +68,15 @@
   let suggestSelection = $state(false)
   let source = $state('')
   let sourceText = $state('')
+  let sourceEvidence=$state<CropEvidence>()
+  let providerSettings=$state(readProviders())
+  let vision=$derived(defaultVision(providerSettings))
+  let providerDialog=$state(false)
+
+  function saveProviders(next:ProviderState){
+    providerSettings=next
+    try {writeProviders(next);return true} catch {notify('无法保存模型设置。');return false}
+  }
   let panelVersion = $state(0)
   const scaleLimit = 4096
   let dialog = $state<'new'|'resize'|null>(null)
@@ -148,13 +160,16 @@
     const crop = paint?.selectionPNG()
     if (!crop) return
     source = crop
-    sourceText = paint?.selectionText() ?? ''
+    const {width,height}=info.selection
+    const notes=paint?.selectionNotes()??[]
+    sourceText=notes.map(note=>note.text).join('\n')
+    sourceEvidence={width,height,notes}
     suggestSelection = false
     side = true
     panelVersion++
     requestAnimationFrame(() => { if ((document.querySelector('.surface')?.clientWidth ?? Infinity) < info.width*zoom+38) fit() })
   }
-  function openCards() { source = ''; sourceText = ''; side = true; panelVersion++ }
+  function openCards() { source = ''; sourceText = ''; sourceEvidence=undefined; side = true; panelVersion++ }
   function demo() {
     if (dirty && !confirm('用示例替换当前画布？未导出的内容将丢失。')) return
     paint?.loadExample()
@@ -197,7 +212,7 @@
       (target.matches('input,textarea,select') || target.isContentEditable)
   }
   function keyboard(e: KeyboardEvent) {
-    if (!info.ready || showingDialog || textControl(e.target) || e.defaultPrevented) return
+    if (!info.ready || showingDialog || providerDialog || textControl(e.target) || e.defaultPrevented) return
     const key = e.key.toLowerCase()
     if (e.ctrlKey || e.metaKey) {
       if (key === 'z') { e.preventDefault(); if (e.shiftKey) paint?.redo(); else paint?.undo() }
@@ -223,13 +238,13 @@
     if (next && !side) tool = next.id
   }
   async function onPaste(e: ClipboardEvent) {
-    if (!info.ready || !paint || e.defaultPrevented || textControl(e.target) || showingDialog || side) return
+    if (!info.ready || !paint || e.defaultPrevented || textControl(e.target) || showingDialog || providerDialog || side) return
     const data = e.clipboardData
     const file = [...(data?.files ?? [])].find(item => item.type.startsWith('image/'))
       ?? [...(data?.items ?? [])].find(item => item.kind === 'file' && item.type.startsWith('image/'))?.getAsFile()
     if (file) {
       e.preventDefault()
-      try { await paint.pasteImage(file); tool = 'select' }
+      try { await paint.pasteImage(file,e.isTrusted); tool = 'select' }
       catch { notify('无法粘贴这张图片。') }
     } else if (!data?.types.length && paint.pasteLocal()) {
       e.preventDefault()
@@ -237,8 +252,10 @@
     }
   }
   async function pasteFromToolbar() {
-    if (await paint?.paste()) tool = 'select'
-    else notify('剪贴板里没有可粘贴的图片。')
+    try {
+      if (await paint?.paste()) tool = 'select'
+      else notify('剪贴板里没有可粘贴的图片。')
+    } catch {notify('无法粘贴这张图片。')}
   }
   function shownTool() { return toolGroups.flatMap(g => [...g.items]).find(item => item.id === tool)?.label ?? '画笔' }
 </script>
@@ -280,7 +297,8 @@
         </div>
       </details>
       <Button class="plain action-library" aria-label="题卡" onclick={openCards} title="题卡"><BookOpen size={17}/><span>题卡</span></Button>
-      <Button class="primary formalize-button" onclick={startFormalize}><ScanLine size={17}/><span>选区转题卡</span></Button>
+      <Button class="plain" aria-label="打开模型设置" title="模型设置" onclick={() => providerDialog=true}><Settings2 size={17}/></Button>
+      <Button class="primary formalize-button" onclick={startFormalize}><ScanLine size={17}/><span>选区识别</span></Button>
     </nav>
   </header>
 
@@ -342,7 +360,7 @@
     {#if side}
       <aside class="panel" aria-label="题卡工作区">
         {#key panelVersion}
-          <Formalize image={source} {sourceText} onclose={() => side=false} oninsert={insertDiagram} />
+          <Formalize image={source} {sourceText} evidence={sourceEvidence} provider={vision} onsettings={() => providerDialog=true} onclose={() => side=false} oninsert={insertDiagram} />
         {/key}
       </aside>
     {/if}
@@ -380,5 +398,16 @@
       {#if dialog === 'resize'}<label class="checkbox"><input type="checkbox" bind:checked={scalePixels}/> 缩放现有像素</label>{/if}
       <footer><DialogClose class="plain">取消</DialogClose><Button class="primary" type="submit">确定</Button></footer>
     </form>
+  </DialogContent>
+</Dialog>
+
+<Dialog bind:open={providerDialog}>
+  <DialogBackdrop class="dialog-backdrop" />
+  <DialogContent class="dialog-card provider-dialog">
+    <header class="dialog-head">
+      <DialogTitle class="dialog-title">模型设置</DialogTitle>
+      <DialogClose class="icon" aria-label="关闭模型设置"><X size={18}/></DialogClose>
+    </header>
+    <ProviderSettings settings={providerSettings} onchange={saveProviders}/>
   </DialogContent>
 </Dialog>

@@ -97,3 +97,5 @@ img,svg{display:block}
     outline-color:Highlight;
   }
 }
+
+.provider-dialog{width:min(560px,calc(100% - 24px));max-height:calc(100dvh - 32px);overflow:auto}

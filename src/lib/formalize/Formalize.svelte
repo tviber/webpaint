@@ -1,10 +1,15 @@
 <script lang="ts">
   import { onDestroy, onMount, untrack } from 'svelte'
+  import { Button } from '@ui-sdk/svelte/button'
+  import RecognitionPreview from './RecognitionPreview.svelte'
+  import type { CropEvidence } from './scene'
   import { Tabs, TabsList, TabsTab, TabsPanel } from '@ui-sdk/svelte/tabs'
-  import { analyzeCrop, cleanTriangle, emptyDraft, example, localDraft, diagramSize, triangleLabels, triangleLayout, trianglePNG, variant, visionEndpoint, type Card, type Draft } from './model'
+  import { analyzeCrop, cleanTriangle, emptyDraft, example, localDraft, diagramSize, triangleLabels, triangleLayout, trianglePNG, variant, visionEndpoint, type Card, type Draft, type Recognition, type VisionSettings } from './model'
 
-  let { image, onclose, sourceText = '', oninsert }: {
-    image: string; onclose: () => void; sourceText?: string; oninsert?: (image: Blob) => void | Promise<void>
+  let { image, onclose, sourceText = '', evidence, provider, onsettings, oninsert }: {
+    image: string; onclose: () => void; sourceText?: string; evidence?:CropEvidence;
+    provider?: (VisionSettings & {providerName:string})|null; onsettings?:()=>void;
+    oninsert?: (image: Blob) => void | Promise<void>
   } = $props()
   const storageKey = 'webpaint.problem-cards.v1'
   let saved = $state<Card[]>([])
@@ -13,21 +18,21 @@
   let revision = $state<string>()
   let parentId = $state<string>()
   let crop = $state('')
+  let cropEvidence=$state.raw<CropEvidence>()
   let transcript = $state('')
   let status = $state('')
   let error = $state('')
   let dirty = $state(false)
   let busy = $state(false)
-  let base = $state('https://api.openai.com/v1')
-  let apiKey = $state('')
-  let model = $state('')
+  let report = $state<Recognition|null>(null)
   let aborter: AbortController | undefined
   let sequence = 0
+  let previousTarget:VisionSettings|null=null
   let removeId = $state<string>()
   const drawing = $derived(cleanTriangle(draft.triangle))
   const layout = $derived(drawing ? triangleLayout(drawing) : null)
   const host = $derived.by(() => {
-    try { return visionEndpoint(base).host } catch { return '' }
+    try { return provider ? visionEndpoint(provider.base).host : '' } catch { return '' }
   })
 
   onMount(() => {
@@ -42,7 +47,19 @@
   $effect(() => {
     const nextCrop = image
     const nextText = sourceText
-    untrack(() => reset(nextCrop, nextText))
+    const nextEvidence=evidence
+    untrack(() => reset(nextCrop, nextText, nextEvidence))
+  })
+
+  $effect(()=>{
+    const next=provider?{base:provider.base,model:provider.model,token:provider.token}:null
+    untrack(()=>{
+      const old=previousTarget
+      previousTarget=next
+      if(!!old!==!!next || (old&&next&&(old.base!==next.base||old.model!==next.model||old.token!==next.token))) {
+        if(busy){cancelAnalysis();status='';error=''}
+      }
+    })
   })
 
   function cancelAnalysis() {
@@ -51,14 +68,17 @@
     aborter = undefined
     busy = false
   }
-  function reset(nextCrop: string, nextText: string) {
+  function reset(nextCrop: string, nextText: string, nextEvidence?:CropEvidence) {
     cancelAnalysis()
     crop = nextCrop
+    cropEvidence=nextEvidence
     transcript = nextText
-    draft = nextText ? localDraft(nextText) : emptyDraft()
+    const local=nextText?localDraft(nextText):null
+    draft=local?.triangle?local:emptyDraft()
+    report=null
     status = ''
     error = ''
-    dirty = Boolean(nextText)
+    dirty = !!local?.triangle
     revision = undefined
     parentId = undefined
     tab = nextCrop || nextText ? 'draft' : 'saved'
@@ -76,9 +96,9 @@
     tab = 'draft'
     recognizeText(example)
   }
-  async function runVision(event: SubmitEvent) {
-    event.preventDefault()
-    if (!crop || busy) return
+  async function runVision() {
+    const chosen=provider
+    if (!crop || busy || !chosen) return
     cancelAnalysis()
     aborter = new AbortController()
     const id = sequence, current = aborter
@@ -87,10 +107,9 @@
     error = ''
     status = '正在识别选区…'
     try {
-      const result = await analyzeCrop(crop, { base, token: apiKey, model }, current.signal)
+      const result = await analyzeCrop(crop, chosen, current.signal, fetch, cropEvidence)
       if (id !== sequence) return
-      draft = result
-      dirty = true
+      report=result
       status = '识别完成。'
     } catch (e) {
       if (id !== sequence) return
@@ -100,6 +119,13 @@
       clearTimeout(timeout)
       if (id === sequence) { busy = false; aborter = undefined }
     }
+  }
+  function applyReport() {
+    if(!report?.question)return
+    const {transcription:_text,diagram:_diagram,...next}=report
+    draft=next
+    dirty=true
+    status='已填入题卡。'
   }
   function persist(next: Card[]): boolean {
     try {
@@ -151,7 +177,9 @@
   }
   function loadCard(card: Card) {
     cancelAnalysis()
+    report=null
     crop = card.image
+    cropEvidence=undefined
     draft = { ...card.draft, triangle: card.draft.triangle ? { ...card.draft.triangle } : null }
     transcript = ''
     parentId = card.parentId
@@ -205,19 +233,28 @@
           <div class="section-title"><strong>画布选区</strong></div>
           <img src={crop} alt="画布选区" />
         </section>
-        <details class="provider">
-          <summary>识别图片</summary>
-          <form onsubmit={runVision}>
-            <label>API 地址 <input type="url" autocomplete="off" bind:value={base} required /></label>
-            <label>视觉模型 ID <input bind:value={model} maxlength="160" required /></label>
-            <label>API Key <input type="password" autocomplete="off" bind:value={apiKey} required /></label>
+        <div class="vision-controls">
+          {#if provider}
+            <div class="model-line"><strong>{provider.providerName}</strong><span>{provider.model}</span></div>
             {#if busy}
-              <button type="button" onclick={() => { cancelAnalysis(); status = '已取消识别。' }}>取消识别</button>
+              <Button type="button" onclick={() => { cancelAnalysis(); status = '已取消识别。' }}>取消识别</Button>
             {:else}
-              <button type="submit" class="primary" disabled={!host}>发送选区{host ? `到 ${host}` : ''}</button>
+              <Button type="button" class="primary" disabled={!host} onclick={runVision}>发送到 {host} 并识别</Button>
             {/if}
-          </form>
-        </details>
+            {#if onsettings}<Button type="button" onclick={onsettings}>更换模型</Button>{/if}
+          {:else}
+            <span>先设置默认视觉模型。</span>
+            {#if onsettings}<Button type="button" onclick={onsettings}>模型设置</Button>{/if}
+          {/if}
+        </div>
+        {#if report}
+          {#key report}
+            <RecognitionPreview {report} onapply={applyReport} onlabel={(id,label)=>{
+              const node=report?.diagram?.nodes.find(n=>n.id===id)
+              if(node)node.label=label
+            }}/>
+          {/key}
+        {/if}
       {/if}
 
       <details class="provider local-form">
@@ -321,6 +358,9 @@
   .workspace .primary:hover:not(:disabled) { background: #194991; }
   .workspace .quiet { color: var(--muted); background: transparent; border-color: transparent; }
   .workspace .count { color: #536784; font-variant-numeric: tabular-nums; }
+  .vision-controls { display:flex; flex-wrap:wrap; align-items:center; gap:6px; }
+  .vision-controls span { color:var(--muted); }
+  .model-line { flex-basis:100%; display:flex; align-items:baseline; gap:7px; flex-wrap:wrap; overflow-wrap:anywhere; }
   .editor { border-top: 1px solid var(--line); margin-top: 13px; padding-top: 12px; }
   .source { border: 1px solid var(--line); border-radius: 8px; padding: 10px; background: #f7f9fc; margin-bottom: 12px; }
   .source img { display: block; max-width: 100%; width: 100%; max-height: 145px; object-fit: contain; margin: 8px auto 0; background: white; border-radius: 3px; }
