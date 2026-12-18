@@ -9,7 +9,7 @@ export function connectionMode(connection:ProviderConnection):ConnectionMode {
   return connection.connection??'direct'
 }
 
-export async function requestProvider(provider:ProviderConnection,op:CompatibleOperation,signal:AbortSignal,body?:string,send=fetch,expectStream=false):Promise<Response>{
+export async function requestProvider(provider:ProviderConnection,op:CompatibleOperation,signal:AbortSignal,body?:string,send=fetch):Promise<Response>{
   const base=providerBase(provider.base),token=provider.token.trim()
   const relay=connectionMode(provider)==='relay'
   const headers:Record<string,string>={}
@@ -42,8 +42,7 @@ export async function requestProvider(provider:ProviderConnection,op:CompatibleO
       void response.body?.cancel().catch(()=>{})
       throw Error('该服务商未加入此部署的转发允许列表。请用浏览器直连，或请站点管理员添加 API 地址。')
     }
-    const contentType=response.headers.get('content-type')??''
-    if(!/^application\/json(?:\s*;|$)/i.test(contentType)&&!(expectStream&&/^text\/event-stream(?:\s*;|$)/i.test(contentType))){
+    if(!/^application\/json(?:\s*;|$)/i.test(response.headers.get('content-type')??'')){
       void response.body?.cancel().catch(()=>{})
       throw Error('此部署没有可用的同源转发服务。')
     }

@@ -11,9 +11,8 @@
     "preview": "vite preview",
     "check": "svelte-check --tsconfig ./tsconfig.json",
     "build": "npm run check && vite build",
-    "test": "node --experimental-strip-types --test cli/*.test.mjs src/lib/drawing-file/*.test.mjs src/lib/formalize/*.test.ts src/lib/paint/*.test.ts src/lib/providers/*.test.ts",
-    "test:e2e": "playwright test",
-    "webpaint": "node cli/webpaint.mjs"
+    "test": "node --experimental-strip-types --test src/lib/formalize/*.test.ts src/lib/paint/*.test.ts src/lib/providers/*.test.ts",
+    "test:e2e": "playwright test"
   },
   "dependencies": {
     "@lucide/svelte": "^0.577.0",
@@ -28,11 +27,5 @@
     "svelte-check": "^4.0.0",
     "typescript": "^5.9.0",
     "vite": "^7.3.0"
-  },
-  "bin": {
-    "webpaint": "cli/webpaint.mjs"
-  },
-  "optionalDependencies": {
-    "@resvg/resvg-js": "2.6.2"
   }
 }

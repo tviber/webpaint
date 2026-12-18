@@ -59,7 +59,6 @@
   let filled = $state(prefs.filled===true)
   let zoom = $state(savedZoom ?? 1)
   let fileInput: HTMLInputElement
-  let drawingInput: HTMLInputElement
   let fileLabel = $state(typeof prefs.fileLabel==='string' ? prefs.fileLabel.slice(0,180) : '未命名')
   let importOnCanvas = false
   let dirty = $state(prefs.dirty===true)
@@ -130,16 +129,6 @@
       notify(layer ? '已插入图片' : '已打开图片')
     } catch { notify('无法打开这张图片，请使用 PNG、JPEG、WebP 或 BMP。') }
   }
-  async function importDrawing(file:File) {
-    try {
-      if (!paint || !await paint.importDrawingFile(file)) return
-      tool = 'select'
-      suggestSelection = false
-      notify('已导入绘图，可拖动选区调整位置。')
-    } catch (error) {
-      notify(error instanceof Error ? error.message : '无法导入绘图 JSON。')
-    }
-  }
   function dragCanvas(event:DragEvent) {
     if (event.dataTransfer?.types.includes('Files')) event.preventDefault()
   }
@@ -148,9 +137,7 @@
     if(!transfer?.files.length)return
     event.preventDefault()
     if (transfer.files.length!==1) { notify('一次只能导入一个文件。'); return }
-    const file=transfer.files[0]
-    if (/\.json$/i.test(file.name)||file.type==='application/json') void importDrawing(file)
-    else void importBlob(file,true)
+    void importBlob(transfer.files[0],true)
   }
   async function insertDiagram(image: Blob) {
     if (!paint) throw new Error('画布尚未就绪。')
@@ -159,27 +146,19 @@
     requestAnimationFrame(fit)
     notify('已插入图片，原图保留在左侧。')
   }
-  function download(url:string,filename:string) {
-    const link=document.createElement('a')
-    link.href=url
-    link.download=filename
-    link.click()
-    notify('已下载 '+filename)
-  }
   async function exportFile(type = 'image/png') {
     try {
       const blob = await paint?.exportImage(type)
       if (!blob) return
       const href = URL.createObjectURL(blob)
-      const name=(fileLabel || 'WebPaint')+'.'+({'image/png':'png','image/jpeg':'jpg','image/webp':'webp'}[blob.type]??'png')
-      download(href,name)
+      const a = document.createElement('a')
+      a.href = href
+      a.download = (fileLabel || 'WebPaint') + '.' + ({'image/png':'png','image/jpeg':'jpg','image/webp':'webp'}[blob.type] ?? 'png')
+      a.click()
       setTimeout(() => URL.revokeObjectURL(href), 2000)
       dirty = false
+      notify('已下载 ' + a.download)
     } catch (error) { notify(error instanceof Error && error.message ? error.message : '导出失败，请重试。') }
-  }
-  function exportSelection() {
-    const image=paint?.selectionPNG()
-    if(image)download(image,(fileLabel||'WebPaint')+'-选区.png')
   }
   function startFormalize() {
     if (!info.selection) {
@@ -294,8 +273,6 @@
 
 <svelte:window onkeydown={keyboard} onpaste={onPaste} />
 <input class="sr-only" aria-label="打开本地图片文件" type="file" accept="image/png,image/jpeg,image/webp,image/bmp,image/gif" bind:this={fileInput} onchange={() => { const chosen = fileInput.files?.[0]; if (chosen) void importBlob(chosen, importOnCanvas); fileInput.value = '' }} />
-<input class="sr-only" aria-label="打开本地绘图 JSON" type="file" accept=".json,application/json" bind:this={drawingInput}
-  onchange={() => { const chosen=drawingInput.files?.[0]; if(chosen)void importDrawing(chosen); drawingInput.value='' }} />
 
 <div class="app" inert={!info.ready} aria-busy={!info.ready}>
   <header class="topbar">
@@ -312,10 +289,8 @@
           <Button onclick={() => openImageDialog('new')}><FilePlus size={16}/> 新建</Button>
           <Button onclick={() => openFile()}><FolderOpen size={16}/> 打开图片 <small>Ctrl O</small></Button>
           <Button onclick={() => openFile(true)}><Image size={16}/> 插入图片到画布</Button>
-          <Button onclick={() => drawingInput.click()}>导入绘图 JSON</Button>
           <hr />
           <Button onclick={() => exportFile('image/png')}><ArrowDownToLine size={16}/> 下载 PNG</Button>
-          <Button disabled={!info.selection} onclick={exportSelection}>下载选区 PNG</Button>
           <Button onclick={() => exportFile('image/jpeg')}>下载 JPEG</Button>
           <Button onclick={() => exportFile('image/webp')}>下载 WebP</Button>
         </div>

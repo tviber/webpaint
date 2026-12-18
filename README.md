@@ -32,18 +32,6 @@ API Key 默认仅保存在当前浏览器标签页的会话中。「在此设备
 
 字段可以改名、增删和排序。「添加文字」可直接把选区内的文字或粘贴的文字加入卡片。也可只保存选区原图。「卡片」里可重新打开以前保存的内容。
 
-## 用本机 Codex 画图
-
-WebPaint 不再直接调用模型画图。本机 Codex 可以调用绘图 CLI，把结构化 JSON 渲染成 PNG 或 SVG，再把 JSON 或 PNG 导回画布。
-
-```sh
-npm ci
-node cli/webpaint.mjs schema
-node cli/webpaint.mjs render cli/example.json -o preview.png
-```
-
-网页从「文件 → 导入绘图 JSON」导入，也支持拖入文件。继续画原图时，可以先导出整张 PNG 或当前选区。详见 [CLI 用法与 JSON 示例](docs/drawing-cli.md)。
-
 ## 构建
 
 `npm run build` 生成 `dist/`。

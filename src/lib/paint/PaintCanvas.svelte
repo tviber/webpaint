@@ -4,8 +4,6 @@
   import { encodeCanvas, floodFill, makeCanvas } from './raster';
   import { readLocalDocument, saveLocalDocument } from './documentStorage';
   import { CanvasEdits } from './canvasEdits';
-  import { drawCommand, intersectDrawingRect, prepareDrawing } from './drawingCommands';
-  import { maxDrawingFileBytes, parseDrawingFile, type DrawingFile } from '../drawing-file/format.mjs';
   import CanvasTextEditor from './CanvasTextEditor.svelte';
   import { clipboardImageType, encodeRegionMetadata, readRegionMetadata, regionClipboardType, type RegionMetadata } from './regionClipboard';
   import { SparseRaster, canFlattenRaster } from './sparseRaster';
@@ -622,62 +620,6 @@
   export function redo(){
     draft=null;stopGesture();const after=future.pop();if(!after)return;
     addFrame(previous,snapshot());restore(after);
-  }
-  function rasterizeDrawing(document:DrawingFile){
-    const {width,height}=document;
-    const scope={x:0,y:0,width,height};
-    const canvas=makeCanvas(width,height),ctx=canvas.getContext('2d',{willReadFrequently:true})!;
-    if(document.background!==null){
-      ctx.fillStyle=document.background??'#ffffff';ctx.fillRect(0,0,width,height);
-    }
-    // This is a bounded bitmap, not a per-command sparse-tile write.
-    const plan=document.commands.length?prepareDrawing(document.commands,scope,ctx,Infinity):null;
-    if(document.commands.length&&!plan)throw new Error('绘图中没有可导入的笔画。');
-    const entries=plan?.entries??[];
-    for(const entry of entries)drawCommand(ctx,scope,entry);
-    const labels=entries.flatMap((entry,i)=>{
-      const note=entry.note;
-      return note&&!entries.slice(i+1).some(later=>overlaps(later.touched,note.rect))?[note]:[];
-    });
-    return {canvas,ctx,scope,labels};
-  }
-
-  export async function importDrawingFile(file:Blob):Promise<boolean>{
-    if(file.size>maxDrawingFileBytes)throw new Error('绘图 JSON 文件太大。');
-    const result=await edits.enqueue(async()=>{
-      const bytes=await file.arrayBuffer();
-      let text:string;
-      try {text=new TextDecoder('utf-8',{fatal:true}).decode(bytes);}
-      catch {throw new Error('绘图文件必须是 UTF-8 JSON。');}
-      return rasterizeDrawing(parseDrawingFile(text));
-    },layer=>{
-      const {ctx,scope,canvas,labels}=layer;
-      commitText();
-      const anchor=selection??artBounds();
-      const placed=translate(scope,anchor);
-      const clip={x:-placed.x,y:-placed.y};
-      // Preserve existing text under transparent portions of the new layer.
-      let remaining=8_388_608;
-      const kept=notes.filter(note=>{
-        const piece=intersectDrawingRect(placed,note.rect);
-        if(!piece.width||!piece.height)return true;
-        if((remaining-=piece.width*piece.height)<0)
-          throw new Error('绘图覆盖的文字太多，请改用较小的选区。');
-        const local=translate(piece,clip);
-        const rgba=ctx.getImageData(local.x,local.y,local.width,local.height).data;
-        for(let i=3;i<rgba.length;i+=4)if(rgba[i])return false;
-        return true;
-      });
-      const next=raster.clone();
-      next.draw(placed,target=>target.drawImage(canvas,placed.x,placed.y));
-      operation(()=>{
-        growTo(placed);raster=next;
-        notes=[...kept,...labels.map(note=>({text:note.text,rect:translate(note.rect,placed)}))];
-        selection=placed;
-      });
-      return true;
-    });
-    return result===true;
   }
   export function selectionPNG():string {
     if(!selection)return '';
