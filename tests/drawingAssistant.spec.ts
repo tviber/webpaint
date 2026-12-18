@@ -232,3 +232,64 @@ test('changing the provider credentials invalidates a prepared drawing without a
   await expect(page.getByRole('button',{name:'应用到画布'})).toHaveCount(0)
   await expect(page.getByRole('button',{name:'撤销',exact:true})).toBeDisabled()
 })
+
+test('search and choose a non-default model by provider without changing the global default',async({page})=>{
+  await page.addInitScript(()=>{
+    localStorage.setItem('webpaint:providers:1',JSON.stringify({
+      providers:[
+        {id:'first',name:'主服务商',base:'https://vision.example/v1',
+          models:[{id:'vision-main',vision:true,enabled:true},{id:'vision-alt',vision:true,enabled:true},
+            {id:'vision-disabled',vision:true,enabled:false},{id:'text-only',vision:false,enabled:true},
+            ...Array.from({length:65},(_,i)=>({id:'备用-'+i,vision:true,enabled:true}))]},
+        {id:'second',name:'绘图服务商',base:'https://draw.example/v1',
+          models:[{id:'vision-alt',vision:true,enabled:true}]},
+      ],
+      defaultModel:{providerId:'first',modelId:'vision-main'},
+    }))
+  })
+  const requests:string[]=[]
+  await page.route('https://draw.example/v1/chat/completions',async route=>{
+    if(route.request().method()==='OPTIONS')return route.fulfill({status:204,headers:cors})
+    requests.push(route.request().postDataJSON().model)
+    await route.fulfill({headers:cors,json:answer({description:'备用模型草稿',commands:[command]})})
+  })
+  await page.goto('/')
+  await expect(page.locator('.app')).toHaveAttribute('aria-busy','false')
+  await page.getByRole('button',{name:'帮我画',exact:true}).click()
+  const models=page.getByRole('combobox',{name:'画图模型'})
+  await expect(models).toHaveValue('')
+  await expect(models.locator('option:checked')).toHaveText('默认 · vision-main')
+  await expect(models.locator('option')).toHaveCount(61)
+  await expect(models.locator('option').filter({hasText:/vision-disabled|text-only/})).toHaveCount(0)
+  await page.getByRole('searchbox',{name:'搜索画图模型'}).fill('绘图服务商')
+  await expect(models.locator('option')).toHaveCount(2)
+  await models.selectOption({label:'vision-alt · 绘图服务商'})
+  await page.getByLabel('想接着画什么？').fill('画一个框')
+  await page.getByRole('button',{name:/发送到 draw.example 并画草稿/}).click()
+  await expect(page.getByText('备用模型草稿',{exact:true})).toBeVisible()
+  expect(requests).toEqual(['vision-alt'])
+  await models.selectOption('')
+  await expect(page.getByRole('button',{name:'应用到画布'})).toHaveCount(0)
+  await page.getByRole('button',{name:'关闭帮我画'}).click()
+  await page.keyboard.press('Control+a')
+  await page.getByRole('button',{name:'选区识别'}).click()
+  await expect(page.getByRole('button',{name:/发送到 vision.example 并识别/})).toBeVisible()
+  expect(await page.evaluate(()=>JSON.parse(localStorage.getItem('webpaint:providers:1')!).defaultModel))
+    .toEqual({providerId:'first',modelId:'vision-main'})
+})
+
+test('a healthy explicit image model works when no global default is configured',async({page})=>{
+  await page.addInitScript(()=>{
+    localStorage.setItem('webpaint:providers:1',JSON.stringify({
+      providers:[{id:'vision',name:'绘图服务商',base:'https://draw.example/v1',
+        models:[{id:'vision-alt',vision:true,enabled:true}]}],
+      defaultModel:null,
+    }))
+  })
+  await page.goto('/')
+  await page.getByRole('button',{name:'帮我画',exact:true}).click()
+  await expect(page.getByText('请选择用于画图的模型。',{exact:true})).toBeVisible()
+  await page.getByRole('combobox',{name:'画图模型'}).selectOption({label:'vision-alt · 绘图服务商'})
+  await page.getByLabel('想接着画什么？').fill('画一个框')
+  await expect(page.getByRole('button',{name:/发送到 draw.example 并画草稿/})).toBeEnabled()
+})

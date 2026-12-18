@@ -74,6 +74,7 @@
   let providerSettings=$state(readProviders())
   let vision=$derived(defaultVision(providerSettings))
   let providerDialog=$state(false)
+  let drawingModel=$state('')
 
   function saveProviders(next:ProviderState){
     providerSettings=next
@@ -372,7 +373,7 @@
       </aside>
     {:else if drawingOpen}
       <aside class="panel" aria-label="帮我画工作区">
-        <DrawingAssistant {paint} provider={vision} revision={info.revision} selection={info.selection}
+        <DrawingAssistant {paint} providers={providerSettings} bind:modelChoice={drawingModel} revision={info.revision} selection={info.selection}
           color={foreground} width={size} onsettings={() => providerDialog=true} onclose={() => drawingOpen=false} />
       </aside>
     {/if}

@@ -3,7 +3,8 @@ export { providerBase } from './transport.ts'
 
 export type ProviderModel = {id: string; enabled: boolean; vision: boolean; manual?: boolean; visionOverride?: boolean}
 export type Provider = {id: string; name: string; base: string; token: string; remember: boolean; connection?: ConnectionMode; models: ProviderModel[]; excludedModels?: string[]}
-export type ProviderState = {providers: Provider[]; defaultModel: {providerId: string; modelId: string} | null}
+export type ModelRef = {providerId: string; modelId: string}
+export type ProviderState = {providers: Provider[]; defaultModel: ModelRef | null}
 export type VisionTarget = {base: string; model: string; token: string; providerName: string; connection?:ConnectionMode}
 
 const KEY='webpaint:providers:1', MAX_MODELS=1000, MAX_PROVIDERS=20, MAX_EXCLUSIONS=4000
@@ -14,8 +15,17 @@ export const emptyProviders=():ProviderState=>({providers:[],defaultModel:null})
 export function modelId(v:unknown): string {
   return typeof v==='string' && /^[^\s\u0000-\u001f\u007f]{1,240}$/u.test(v.trim())?v.trim():''
 }
+export function visualModelChoices(settings:ProviderState) {
+  return settings.providers.flatMap(p=>p.models.filter(m=>m.vision&&m.enabled).map(m=>({
+    value:JSON.stringify([p.id,m.id]),
+    label:`${m.id} · ${p.name}`,
+    ref:{providerId:p.id,modelId:m.id},
+  })))
+}
 export function defaultVision(settings:ProviderState):VisionTarget|null {
-  const picked=settings.defaultModel
+  return resolveVision(settings,settings.defaultModel)
+}
+export function resolveVision(settings:ProviderState,picked:ModelRef|null):VisionTarget|null {
   if(!picked)return null
   const provider=settings.providers.find(p=>p.id===picked.providerId)
   const model=provider?.models.find(m=>m.id===picked.modelId && m.vision && m.enabled)

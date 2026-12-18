@@ -4,13 +4,13 @@
   import {ScanLine, X, Sparkles, Check} from '@lucide/svelte'
   import FieldSelect from '../ui/FieldSelect.svelte'
   import {providerBase} from '../providers/transport'
-  import type {VisionSettings} from '../providers/visionChat'
+  import {defaultVision,resolveVision,visualModelChoices,type ProviderState} from '../providers/settings'
   import {contains} from '../paint/geometry'
   import type {DrawingFrame,PaintApi,Rect} from '../paint/types'
   import {instructionLimit,requestDrawing,type DrawingResult} from './agent'
 
-  let {paint,provider,revision,selection,color,width,onsettings,onclose}: {
-    paint?:PaintApi; provider?: (VisionSettings&{providerName:string})|null;
+  let {paint,providers,modelChoice=$bindable(''),revision,selection,color,width,onsettings,onclose}: {
+    paint?:PaintApi; providers:ProviderState; modelChoice?:string;
     revision?:number; selection:Rect|null; color:string; width:number; onsettings:()=>void; onclose:()=>void;
   }=$props()
   let scope=$state<'selection'|'viewport'|null>(null)
@@ -18,6 +18,19 @@
   const scopeOptions=$derived(selection?
     [{label:'当前选区',value:'selection' as const},{label:'可见画布',value:'viewport' as const}]:
     [{label:'可见画布',value:'viewport' as const}])
+  let modelQuery=$state('')
+  const choices=$derived(visualModelChoices(providers))
+  const match=$derived(modelChoice?choices.find(option=>option.value===modelChoice):undefined)
+  const systemDefault=$derived(defaultVision(providers))
+  const provider=$derived(modelChoice?(match?resolveVision(providers,match.ref):null):systemDefault)
+  const filtered=$derived(choices.filter(option=>option.label.toLowerCase().includes(modelQuery.trim().toLowerCase())))
+  const modelOptions=$derived.by(()=>{
+    const list=filtered.slice(0,60)
+    const defaultOption={value:'',label:systemDefault?`默认 · ${systemDefault.model}`:'使用默认模型'}
+    if(match&&!list.some(option=>option.value===match.value))list.unshift(match)
+    if(modelChoice&&!match)return [defaultOption,{value:modelChoice,label:'原模型不可用，请重新选择',disabled:true},...list]
+    return [defaultOption,...list]
+  })
   let instruction=$state('')
   let progress=$state('')
   let error=$state('')
@@ -59,7 +72,7 @@
     })
   })
   $effect(()=>{
-    const signature=provider ? JSON.stringify([provider.base,provider.model,provider.connection,provider.token]) : ''
+    const signature=provider ? JSON.stringify([modelChoice,provider.base,provider.model,provider.connection,provider.token]) : ''
     untrack(()=>{
       if(signature!==previousProvider){
         lastApplied=null
@@ -162,11 +175,15 @@
       placeholder="描述要添加的内容和位置"></textarea>
     <div class="controls">
       <FieldSelect label="画图范围" options={scopeOptions} bind:value={() => effectiveScope==='selection'&&!selection?'viewport':effectiveScope, value=>scope=value} compact disabled={pending || !!proposed}/>
-      {#if provider && host}
-        <div class="provider"><strong>{provider.providerName}</strong><small>{provider.model}</small></div>
-      {/if}
       <Button type="button" class="plain" onclick={onsettings}>模型设置</Button>
     </div>
+    {#if choices.length>12}
+      <input class="model-search" type="search" aria-label="搜索画图模型" placeholder="搜索模型或服务商" bind:value={modelQuery} onkeydown={event=>{if(event.key==='Enter')event.preventDefault()}}/>
+    {/if}
+    <FieldSelect label="画图模型" options={modelOptions} bind:value={modelChoice} stretch compact />
+    {#if filtered.length>60}<small>显示前 60 个模型，可搜索其他模型。</small>
+    {:else if modelQuery && !filtered.length}<small>没有匹配的模型。</small>{/if}
+    {#if provider && host}<small class="provider">{provider.providerName} · {provider.model}</small>{/if}
     {#if provider&&host}
       <p class="scope-note">发送所选范围的截图与文字、你的指令及上一轮摘要。不发送范围外的内容；需要时会再发送一张范围内的局部截图。</p>
       {#if pending}
@@ -175,7 +192,7 @@
         <Button type="submit" class="primary send" disabled={!instruction.trim()||!paint}>发送到 {host} 并画草稿</Button>
       {/if}
     {:else}
-      <p class="scope-note">先在模型设置中选择默认视觉模型。</p>
+      <p class="scope-note">{choices.length ? '请选择用于画图的模型。' : '先在模型设置中启用支持图片的模型。'}</p>
     {/if}
   </form>
 
@@ -204,7 +221,8 @@
   .prompt { font-weight:650; }
   textarea { box-sizing:border-box; resize:vertical; min-height:75px; width:100%; border:1px solid var(--line); border-radius:7px; padding:9px; font:inherit; color:inherit; background:#f9fbff; }
   .controls { flex-wrap:wrap; }
-  .provider { flex:1 1 75px; min-width:0; overflow-wrap:anywhere; display:grid; }
+  .provider { min-width:0; overflow-wrap:anywhere; }
+  .model-search { min-width:0; width:100%; border:1px solid var(--line); border-radius:5px; padding:6px 8px; background:#f9fbff; }
   small,.scope-note { color:var(--muted); }
   .scope-note { margin:0; font-size:11px; line-height:1.45; }
   .review,.notice { margin:0 14px 12px; padding:10px; border:1px solid var(--line); border-radius:7px; background:#f6f9ff; }
