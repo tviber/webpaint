@@ -12,7 +12,9 @@ async function drag(page: Page, start: [number, number], end: [number, number]) 
 async function useExample(page: Page, offline = false) {
   await page.getByRole('button',{name:'载入示例'}).click()
   await page.getByText('勾股定理示例',{exact:true}).waitFor()
-  await drag(page,[.073,.10],[.88,.87])
+  await page.getByLabel('画布工具',{exact:true}).focus()
+  await page.keyboard.press('Control+a')
+  await expect(page.locator('.selection-status')).toHaveText('选区 960 × 600')
   await page.getByRole('button',{name:'选区识别'}).click()
   await expect(page.getByAltText('画布选区')).toBeVisible()
   if(offline){

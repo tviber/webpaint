@@ -2,9 +2,10 @@
   import { Button } from '@ui-sdk/svelte/button'
   import { Toolbar, ToolbarButton, ToolbarGroup } from '@ui-sdk/svelte/toolbar'
   import { Dialog, DialogBackdrop, DialogClose, DialogContent, DialogDescription, DialogTitle } from '@ui-sdk/svelte/dialog'
-  import { ArrowDownToLine, ArrowRight, BookOpen, Brush, Check, ChevronDown, Clipboard, Crop, Eraser, FileImage, FilePlus, FlipHorizontal2, FlipVertical2, FolderOpen, Hand, Image, Minus, PaintBucket, Pencil, Pipette, Plus, Redo2, RotateCcw, RotateCw, ScanLine, Scissors, Square, SquareDashed, Triangle, Type, Undo2, Circle, ZoomIn, Copy, Settings2, X } from '@lucide/svelte'
+  import { ArrowDownToLine, ArrowRight, BookOpen, Brush, Check, ChevronDown, Clipboard, Crop, Eraser, FileImage, FilePlus, FlipHorizontal2, FlipVertical2, FolderOpen, Hand, Image, Minus, PaintBucket, Pencil, Pipette, Plus, Redo2, RotateCcw, RotateCw, ScanLine, Scissors, Square, SquareDashed, Triangle, Type, Undo2, Circle, ZoomIn, Copy, Settings2, Sparkles, X } from '@lucide/svelte'
   import PaintCanvas from './lib/paint/PaintCanvas.svelte'
   import Formalize from './lib/formalize/Formalize.svelte'
+  import DrawingAssistant from './lib/drawing/DrawingAssistant.svelte'
   import FieldSelect from './lib/ui/FieldSelect.svelte'
   import ProviderSettings from './lib/providers/ProviderSettings.svelte'
   import { defaultVision, readProviders, writeProviders, type ProviderState } from './lib/providers/settings'
@@ -65,6 +66,7 @@
   let notice = $state('')
   let noticeTimer: ReturnType<typeof setTimeout>
   let side = $state(false)
+  let drawingOpen = $state(false)
   let suggestSelection = $state(false)
   let source = $state('')
   let sourceText = $state('')
@@ -165,11 +167,13 @@
     sourceText=notes.map(note=>note.text).join('\n')
     sourceEvidence={width,height,notes}
     suggestSelection = false
+    drawingOpen = false
     side = true
     panelVersion++
     requestAnimationFrame(() => { if ((document.querySelector('.surface')?.clientWidth ?? Infinity) < info.width*zoom+38) fit() })
   }
-  function openCards() { source = ''; sourceText = ''; sourceEvidence=undefined; side = true; panelVersion++ }
+  function toggleDrawing() { side = false; suggestSelection = false; drawingOpen = !drawingOpen }
+  function openCards() { drawingOpen = false; source = ''; sourceText = ''; sourceEvidence=undefined; side = true; panelVersion++ }
   function demo() {
     if (dirty && !confirm('用示例替换当前画布？未导出的内容将丢失。')) return
     paint?.loadExample()
@@ -233,6 +237,7 @@
     if (e.altKey) return
     if (key === 'escape') {
       if (side) side = false
+      else if (drawingOpen) drawingOpen = false
       else { paint?.clearSelection(); suggestSelection = false }
     }
     if ((key === 'delete' || key === 'backspace') && info.selection && !side) { e.preventDefault(); paint?.deleteSelection() }
@@ -299,6 +304,7 @@
       </details>
       <Button class="plain action-library" aria-label="卡片" onclick={openCards} title="卡片"><BookOpen size={17}/><span>卡片</span></Button>
       <Button class="plain icon-action" aria-label="打开模型设置" title="模型设置" onclick={() => providerDialog=true}><Settings2 size={17}/></Button>
+      <Button class="plain drawing-button" aria-label="帮我画" title="帮我画" aria-expanded={drawingOpen} onclick={toggleDrawing}><Sparkles size={16}/><span>帮我画</span></Button>
       <Button class="primary formalize-button" onclick={startFormalize}><ScanLine size={17}/><span>选区识别</span></Button>
     </nav>
   </header>
@@ -351,7 +357,7 @@
     </ToolbarGroup>
   </Toolbar>
 
-  <main class="editor-shell" class:with-panel={side}>
+  <main class="editor-shell" class:with-panel={side || drawingOpen}>
     <div class="surface" aria-label="绘图工作区">
       {#if suggestSelection && !info.selection}<div class="selection-guide"><SquareDashed size={17}/> 拖动框选文字和图形。 <Button aria-label="关闭提示" class="icon" onclick={() => suggestSelection=false}><X size={15}/></Button></div>{/if}
       <div class="canvas-holder">
@@ -363,6 +369,11 @@
         {#key panelVersion}
           <Formalize image={source} {sourceText} evidence={sourceEvidence} provider={vision} onsettings={() => providerDialog=true} onclose={() => side=false} oninsert={insertDiagram} />
         {/key}
+      </aside>
+    {:else if drawingOpen}
+      <aside class="panel" aria-label="帮我画工作区">
+        <DrawingAssistant {paint} provider={vision} revision={info.revision} selection={info.selection}
+          color={foreground} width={size} onsettings={() => providerDialog=true} onclose={() => drawingOpen=false} />
       </aside>
     {/if}
   </main>

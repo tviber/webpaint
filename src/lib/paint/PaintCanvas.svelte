@@ -4,10 +4,11 @@
   import { encodeCanvas, floodFill, makeCanvas } from './raster';
   import { readLocalDocument, saveLocalDocument } from './documentStorage';
   import { CanvasEdits } from './canvasEdits';
+  import { drawAgentEntry, intersectDrawingRect, prepareDrawing, validDrawingRect, type PreparedDrawing } from './agentRendering';
   import CanvasTextEditor from './CanvasTextEditor.svelte';
   import { clipboardImageType, encodeRegionMetadata, readRegionMetadata, regionClipboardType, type RegionMetadata } from './regionClipboard';
   import { SparseRaster, canFlattenRaster } from './sparseRaster';
-  import type { PaintState, Point, Rect, RegionNote, Tool } from './types';
+  import type { DrawCommand, DrawingDetail, DrawingFrame, PaintState, Point, Rect, RegionNote, Tool } from './types';
 
   let { tool='brush', foreground='#181a23', background='#ffffff', size=3, filled=false, zoom=1,
     onchange, onpick, onerror, onpaste }: {
@@ -54,6 +55,15 @@
   let internal:{image:HTMLCanvasElement; notes:RegionNote[]; inSystem:boolean}|null=null;
   let gesture:Gesture|null=null;
   const edits=new CanvasEdits(()=>!!gesture||!!pan);
+  let drawingRevision=0;
+  let drawingPreview:PreparedDrawing|null=null;
+  const canUseDrawing=()=>ready&&!draft&&edits.canApplyNow;
+  function markDrawingChanged(publish=false){
+    drawingRevision++;
+    const redraw=!!drawingPreview;
+    drawingPreview=null;
+    if(publish){if(redraw)drawOverlay();onchange?.(readState());}
+  }
   const shapes:Tool[]=['line','rect','ellipse','triangle','arrow'];
   const pen:Tool[]=['brush','pencil','eraser'];
   const historyBytes=96*1024*1024;
@@ -122,6 +132,7 @@
     }
   }
   function restore(frame:Frame){
+    markDrawingChanged();
     setArea(frame.area);raster=frame.raster.clone();paper=frame.paper;
     notes=[...frame.notes];selection=null;update();
   }
@@ -154,7 +165,7 @@
     refreshView();requestView();onchange?.(readState());
     if(save)rememberDocument();
   }
-  function commit(frame:Frame){addFrame(previous,frame);future=[];update();}
+  function commit(frame:Frame){markDrawingChanged();addFrame(previous,frame);future=[];update();}
   function stopGesture(){
     if(!gesture)return;
     const g=gesture;
@@ -172,7 +183,7 @@
   function growTo(r:Rect){
     const area=artBounds(),next=covering(area,r);
     if(contains(area,r))return;
-    setArea(next);
+    setArea(next);markDrawingChanged();
     requestView();onchange?.(readState());
   }
 
@@ -304,6 +315,13 @@
   function drawOverlay(){
     if(!overlay)return;
     const ctx=top();ctx.clearRect(buffer.x,buffer.y,buffer.width,buffer.height);
+    if(drawingPreview&&!gesture&&!pan&&!draft){
+      const plan=drawingPreview;
+      ctx.save();
+      ctx.beginPath();ctx.rect(plan.scope.x,plan.scope.y,plan.scope.width,plan.scope.height);ctx.clip();
+      for(const entry of plan.entries)if(overlaps(entry.touched,buffer))drawAgentEntry(ctx,plan.scope,entry);
+      ctx.restore();ctx.beginPath();
+    }
     const g=gesture;
     if(g?.transform){
       const {source,destination}=g.transform;
@@ -448,6 +466,7 @@
     e.preventDefault();overlay.focus({preventScroll:true});
     if(!canFlattenRaster(selection)){onerror?.('选区太大，请缩小选区再调整大小。');return;}
     gesture={id:e.pointerId,start:at,previous:at,tool,transform:scaleTransform({...selection},anchor)};
+    markDrawingChanged(true);
     overlay.setPointerCapture(e.pointerId);drawOverlay();
   }
   function resizeKey(e:KeyboardEvent,anchor:ResizeAnchor){
@@ -492,7 +511,7 @@
     if(tool!=='select'||e.button===1)deselect();
     e.preventDefault();overlay.focus({preventScroll:true});
     if(tool==='pan'||e.button===1){
-      pan={id:e.pointerId,x:e.clientX,y:e.clientY};overlay.setPointerCapture(e.pointerId);return;
+      pan={id:e.pointerId,x:e.clientX,y:e.clientY};drawOverlay();overlay.setPointerCapture(e.pointerId);return;
     }
     const at=artPoint(e,tool==='select');
     if(tool==='picker'){
@@ -534,7 +553,7 @@
       ...(pen.includes(tool)?{before:snapshot()}:{}),
       ...(shapes.includes(tool)?{shapeStyle:{color:activeColor(tool),width:activeWidth(tool),filled}}:{}),
     };
-    gesture=g;overlay.setPointerCapture(e.pointerId);
+    gesture=g;if(g.tool!=='select'||g.transform)markDrawingChanged(true);overlay.setPointerCapture(e.pointerId);
     if(pen.includes(g.tool)){stroke(g.tool,at,at);paintMain();}
     drawOverlay();
   }
@@ -577,7 +596,7 @@
     if(overlay.hasPointerCapture(e.pointerId))overlay.releasePointerCapture(e.pointerId);
   }
   function pointerUp(e:PointerEvent,useEndpoint=true){
-    if(pan?.id===e.pointerId){pan=null;release(e);rememberDocument();edits.gestureEnded();return;}
+    if(pan?.id===e.pointerId){pan=null;release(e);drawOverlay();rememberDocument();edits.gestureEnded();return;}
     const g=gesture;if(!g||g.id!==e.pointerId)return;
     // Commit all previewed geometry as it was shown; the release event
     // signals completion, not a new rectangle/line endpoint.
@@ -604,13 +623,13 @@
     }
   }
   function pointerCancel(e:PointerEvent){
-    if(pan?.id===e.pointerId){pan=null;release(e);rememberDocument();edits.gestureEnded();}
+    if(pan?.id===e.pointerId){pan=null;release(e);drawOverlay();rememberDocument();edits.gestureEnded();}
     const g=gesture;
     if(g?.id===e.pointerId){stopGesture();drawOverlay();}
   }
 
   function readState():PaintState{
-    return {ready,width,height,canUndo:!!previous.length,canRedo:!!future.length,selection:selection?{...selection}:null};
+    return {ready,width,height,canUndo:!!previous.length,canRedo:!!future.length,selection:selection?{...selection}:null,revision:drawingRevision};
   }
   export { readState as state };
   export function undo(){
@@ -620,6 +639,132 @@
   export function redo(){
     draft=null;stopGesture();const after=future.pop();if(!after)return;
     addFrame(previous,snapshot());restore(after);
+  }
+  function visibleDrawingArea():Rect|null{
+    if(!surface||!artboard)return null;
+    const art=artboard.getBoundingClientRect(),view=surface.getBoundingClientRect();
+    const left=view.left+surface.clientLeft,top=view.top+surface.clientTop;
+    const x=Math.ceil((left-art.left)/zoom),y=Math.ceil((top-art.top)/zoom);
+    const right=Math.floor((left+surface.clientWidth-art.left)/zoom);
+    const bottom=Math.floor((top+surface.clientHeight-art.top)/zoom);
+    const visible=intersect({x:originX+x,y:originY+y,width:right-x,height:bottom-y},artBounds());
+    return validDrawingRect(visible)?visible:null;
+  }
+  function frameCurrent(frame:DrawingFrame){
+    return canUseDrawing()&&!!frame&&frame.revision===drawingRevision&&validDrawingRect(frame.scope)&&contains(artBounds(),frame.scope);
+  }
+  export function captureDrawing(source:'selection'|'viewport',detail?:DrawingDetail):DrawingFrame|null{
+    if(!canUseDrawing())return null;
+    let scope:Rect|null;
+    if(detail){
+      const {frame,region}=detail;
+      if(!frameCurrent(frame)||!validDrawingRect(region)||
+        !contains({x:0,y:0,width:frame.scope.width,height:frame.scope.height},region))return null;
+      scope=translate(region,frame.scope);
+    }else scope=source==='selection'?selection&&{...selection}:visibleDrawingArea();
+    if(!scope||!validDrawingRect(scope)||!contains(artBounds(),scope))return null;
+    const scale=Math.min(1,960/Math.max(scope.width,scope.height));
+    const imageWidth=Math.max(1,Math.floor(scope.width*scale)),imageHeight=Math.max(1,Math.floor(scope.height*scale));
+    try {
+      const capture=makeCanvas(imageWidth,imageHeight),ctx=capture.getContext('2d')!;
+      const sx=imageWidth/scope.width,sy=imageHeight/scope.height;
+      ctx.setTransform(sx,0,0,sy,-scope.x*sx,-scope.y*sy);
+      render(ctx,scope);
+      ctx.resetTransform();
+      let image=capture.toDataURL('image/png');
+      const encodedLimit=1_200_000;
+      if(image.length>encodedLimit){
+        ctx.globalCompositeOperation='destination-over';ctx.fillStyle='white';ctx.fillRect(0,0,imageWidth,imageHeight);
+        image=capture.toDataURL('image/jpeg',.78);
+        if(image.length>encodedLimit)image=capture.toDataURL('image/jpeg',.60);
+      }
+      if(!image.startsWith('data:image/')||image.length>encodedLimit)return null;
+      let chars=2400;
+      const known:RegionNote[]=[];
+      for(const note of notes.filter(n=>contains(scope!,n.rect)).sort((a,b)=>a.rect.y-b.rect.y||a.rect.x-b.rect.x)){
+        const text=note.text.slice(0,Math.min(chars,420)).trim();
+        if(text)known.push({text,rect:translate(note.rect,{x:-scope.x,y:-scope.y})});
+        chars-=text.length;
+        if(known.length>=24||chars<=0)break;
+      }
+      return {scope,image,imageWidth,imageHeight,notes:known,revision:drawingRevision};
+    } catch {return null;}
+  }
+  function prepareAgentPlan(frame:DrawingFrame,commands:DrawCommand[]){
+    if(!frameCurrent(frame))return null;
+    return prepareDrawing(commands,frame.scope,makeCanvas(1,1).getContext('2d')!);
+  }
+  export function previewDrawing(frame:DrawingFrame,commands:DrawCommand[]):boolean{
+    const plan=prepareAgentPlan(frame,commands);
+    if(!plan)return false;
+    drawingPreview=plan;drawOverlay();
+    return true;
+  }
+  export function clearDrawingPreview(){
+    if(!drawingPreview)return;
+    drawingPreview=null;drawOverlay();
+  }
+  export function applyDrawing(frame:DrawingFrame,commands:DrawCommand[]):boolean{
+    const plan=prepareAgentPlan(frame,commands);
+    if(!plan)return false;
+    const next=raster.clone();
+    let nextNotes:RegionNote[];
+    try {
+      // Compare only potentially affected note pixels, with one shared budget.
+      // Exceeding it rejects the proposal atomically; it cannot erase old notes.
+      const side=128;
+      const scratch=makeCanvas(side,side).getContext('2d',{willReadFrequently:true})!;
+      let budget=2_000_000;
+      const consume=(size:number)=>{
+        budget-=size;
+        if(budget<0)throw new RangeError('选区文字过多，请缩小绘制范围。');
+      };
+      const entries=plan.entries;
+      function* notePatches(rect:Rect,start:number){
+        for(let i=start;i<entries.length;i++){
+          const overlap=intersectDrawingRect(rect,entries[i].touched);
+          for(let y=overlap.y;y<overlap.y+overlap.height;y+=side)for(let x=overlap.x;x<overlap.x+overlap.width;x+=side){
+            yield {x,y,width:Math.min(side,overlap.x+overlap.width-x),height:Math.min(side,overlap.y+overlap.height-y)};
+          }
+        }
+      }
+      const sample=(region:Rect,paint:(ctx:CanvasRenderingContext2D)=>void)=>{
+        scratch.resetTransform();scratch.clearRect(0,0,region.width,region.height);
+        scratch.translate(-region.x,-region.y);paint(scratch);
+        return scratch.getImageData(0,0,region.width,region.height).data;
+      };
+      const pixels=(source:SparseRaster,region:Rect)=>sample(region,ctx=>source.render(ctx,region));
+      const added:{note:RegionNote;checks:{region:Rect;mask:Uint8ClampedArray;before:Uint8ClampedArray}[]}[]=[];
+      for(const [i,entry] of plan.entries.entries()){
+        next.draw(entry.touched,ctx=>drawAgentEntry(ctx,plan.scope,entry));
+        if(!entry.note)continue;
+        const checks:typeof added[number]['checks']=[];
+        for(const region of notePatches(entry.note.rect,i+1)){
+          consume(3*region.width*region.height);
+          const mask=sample(region,ctx=>drawAgentEntry(ctx,plan.scope,entry));
+          if(!mask.some((value,j)=>j%4===3&&value>0))continue;
+          checks.push({region,mask,before:pixels(next,region)});
+        }
+        added.push({note:entry.note,checks});
+      }
+      nextNotes=notes.filter(note=>{
+        for(const region of notePatches(note.rect,0)){
+          consume(2*region.width*region.height);
+          const before=pixels(raster,region),after=pixels(next,region);
+          if(before.some((value,i)=>value!==after[i]))return false;
+        }
+        return true;
+      });
+      for(const {note,checks} of added){
+        const hidden=checks.some(({region,mask,before})=>{
+          const after=pixels(next,region);
+          return before.some((value,i)=>mask[i-i%4+3]>0&&value!==after[i]);
+        });
+        if(!hidden&&!nextNotes.some(n=>n.text===note.text&&sameRect(n.rect,note.rect)))nextNotes.push(note);
+      }
+    }catch{return false;}
+    operation(()=>{raster=next;notes=nextNotes;});
+    return true;
   }
   export function selectionPNG():string {
     if(!selection)return '';
@@ -704,6 +849,7 @@
   };
   export function pasteLocal(onlyUnsynced=false){
     if(!internal||(onlyUnsynced&&internal.inSystem))return false;
+    markDrawingChanged(true);
     const {image,notes}=internal;
     if(edits.canApplyNow)applyPaste({image,notes});
     else void edits.enqueue(async()=>({image,notes}),applyPaste).catch(()=>onerror?.('无法粘贴这张图片。'));
@@ -715,6 +861,7 @@
     return {image,notes};
   }
   export async function pasteImage(file:Blob,fromClipboard=false){
+    markDrawingChanged(true);
     await edits.enqueue(async()=>{
       let metadata:RegionMetadata|null=null;
       if(fromClipboard&&file.size<=48*1024*1024&&navigator.clipboard?.read){
@@ -737,6 +884,7 @@
   }
   export async function paste():Promise<boolean|null>{
     if(pasteLocal(true))return true;
+    markDrawingChanged(true);
     const available=internal;
     return (await edits.enqueue(async()=>{
       if(!navigator.clipboard?.read)return available;
@@ -819,6 +967,7 @@
     return createImageBitmap(file);
   }
   export async function importFile(file:Blob,asLayer=false):Promise<boolean>{
+    markDrawingChanged(true);
     if(!asLayer)edits.reset();
     const applied=await edits.enqueue(()=>decodeImage(file),bitmap=>{
       if(asLayer)commitText();else draft=null;
@@ -834,6 +983,7 @@
     return applied===true;
   }
   export async function insertDiagram(file:Blob):Promise<boolean>{
+    markDrawingChanged(true);
     const inserted=await edits.enqueue(()=>createImageBitmap(file),diagram=>{
       commitText();
       const extra=300;

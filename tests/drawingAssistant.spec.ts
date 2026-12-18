@@ -1,0 +1,234 @@
+import {expect,test,type Page} from '@playwright/test'
+
+const endpoint='https://vision.example/v1/chat/completions'
+const cors={'access-control-allow-origin':'*','access-control-allow-headers':'content-type'}
+const answer=(value:unknown)=>({choices:[{message:{content:JSON.stringify(value)}}]})
+const command={kind:'rect',x1:450,y1:400,x2:850,y2:750,fill:'#ca304a'}
+const submit=(page:Page)=>page.getByRole('button',{name:/发送到 vision.example 并画草稿/}).click()
+const snapshot=(page:Page)=>page.getByLabel('画布内容',{exact:true}).evaluate((node:HTMLCanvasElement)=>node.toDataURL())
+async function open(page:Page,prompt='延续现有内容，在右侧加红框'){
+  await page.addInitScript(()=>{
+    localStorage.setItem('webpaint:providers:1',JSON.stringify({
+      providers:[{id:'mock',name:'识别服务',base:'https://vision.example/v1',models:[{id:'vision',vision:true,enabled:true}]}],
+      defaultModel:{providerId:'mock',modelId:'vision'},
+    }))
+  })
+  await page.goto('/')
+  await expect(page.locator('.app')).toHaveAttribute('aria-busy','false')
+  await page.getByRole('button',{name:'帮我画',exact:true}).click()
+  await page.getByLabel('想接着画什么？').fill(prompt)
+}
+async function drag(page:Page,from:[number,number],to:[number,number]){
+  const art=(await page.locator('.artboard').boundingBox())!
+  await page.mouse.move(art.x+from[0],art.y+from[1])
+  await page.mouse.down()
+  await page.mouse.move(art.x+to[0],art.y+to[1],{steps:7})
+  await page.mouse.up()
+}
+
+test('selected context sends no outside text; preview is non-destructive; a batch applies and undoes in one step',async({page})=>{
+  let posts=0
+  await page.route(endpoint,async route=>{
+    if(route.request().method()==='OPTIONS')return route.fulfill({status:204,headers:cors})
+    posts++
+    const parts=route.request().postDataJSON().messages[1].content
+    const data=JSON.parse(parts[1].text)
+    expect(data.notes.map((n:{text:string})=>n.text)).toEqual(['现有标题'])
+    expect(data.scope).toEqual({width:360,height:240})
+    expect(parts[0].image_url.url).toMatch(/^data:image\//)
+    await route.fulfill({headers:cors,json:answer({description:'右侧增加了框和标签',commands:[command,
+      {kind:'text',x:530,y:510,text:'新增标签',color:'#ffffff',size:16}]})})
+  })
+  await open(page)
+  const art=page.getByLabel('画布工具',{exact:true})
+  for(const [text,x,y] of [['现有标题',40,44],['不要发送',510,120]] as const){
+    await art.focus()
+    await page.keyboard.press('t')
+    const box=(await page.locator('.artboard').boundingBox())!
+    await page.mouse.click(box.x+x,box.y+y)
+    await page.getByRole('textbox',{name:'画布文字'}).fill(text)
+    await page.keyboard.press('Control+Enter')
+  }
+  await art.focus()
+  await page.keyboard.press('s')
+  await drag(page,[12,18],[372,258])
+  await expect(page.getByRole('combobox',{name:'画图范围'})).toHaveValue('selection')
+  const before=await snapshot(page)
+  expect(posts).toBe(0)
+  await submit(page)
+  await expect(page.getByRole('region',{name:'画图方案'})).toBeVisible()
+  expect(await snapshot(page)).toBe(before)
+  await expect.poll(()=>art.evaluate((c:HTMLCanvasElement)=>{
+    const [r,g,b,a]=c.getContext('2d')!.getImageData(294,182,1,1).data
+    return a>0&&r>g+70&&r>b+70
+  })).toBe(true)
+  await page.getByRole('button',{name:'应用到画布'}).click()
+  await expect(page.getByText('已画到画布。可以一次撤销。')).toBeVisible()
+  const after=await snapshot(page)
+  expect(after).not.toBe(before)
+  await expect.poll(()=>page.getByLabel('画布内容',{exact:true}).evaluate((c:HTMLCanvasElement)=>
+    [...c.getContext('2d')!.getImageData(294,182,1,1).data])).toEqual([202,48,74,255])
+  await page.getByRole('button',{name:'撤销',exact:true}).click()
+  expect(await snapshot(page)).toBe(before)
+  await page.getByRole('button',{name:'重做',exact:true}).click()
+  expect(await snapshot(page)).toBe(after)
+  expect(posts).toBe(1)
+})
+
+test('a detail read stays within the original scope, and editing while the draft is open makes it stale',async({page})=>{
+  let posts=0,lastWidth=0
+  await page.route(endpoint,async route=>{
+    if(route.request().method()==='OPTIONS')return route.fulfill({status:204,headers:cors})
+    const payload=JSON.parse(route.request().postDataJSON().messages[1].content[1].text)
+    posts++
+    if(posts===1){
+      lastWidth=payload.scope.width
+      expect(payload.detailAvailable).toBe(true)
+      expect(payload.imageRegion.width).toBe(1000)
+    }else{
+      expect(payload.scope.width).toBe(lastWidth)
+      expect(payload.detailAvailable).toBe(false)
+      expect(payload.imageRegion.width).toBeCloseTo(500,-1)
+    }
+    const result=posts===1?{description:'先确认左上角',inspect:{x1:0,y1:0,x2:500,y2:500}}:
+      {description:'可继续画',commands:[command]}
+    await route.fulfill({headers:cors,json:answer(result)})
+  })
+  await open(page)
+  await submit(page)
+  await expect(page.getByRole('button',{name:'应用到画布'})).toBeVisible()
+  const before=await snapshot(page)
+  await page.getByRole('button',{name:'画笔',exact:true}).click()
+  await drag(page,[45,75],[95,95])
+  await expect(page.getByRole('alert')).toHaveText('画布已变更。请重新发送。')
+  await expect(page.getByRole('button',{name:'应用到画布'})).toHaveCount(0)
+  expect(await snapshot(page)).not.toBe(before)
+  expect(posts).toBe(2)
+})
+
+test('even on a narrow phone the named canvas assistant opens without horizontal page scrolling',async({page})=>{
+  await page.setViewportSize({width:320,height:750})
+  await open(page)
+  await expect(page.getByRole('heading',{name:'帮我画'})).toBeVisible()
+  await expect(page.getByRole('combobox',{name:'画图范围'})).toHaveValue('viewport')
+  expect(await page.evaluate(()=>document.documentElement.scrollWidth)).toBe(320)
+})
+
+test('closing during a request cancels it, and reopening does not resurrect its output',async({page})=>{
+  let started!:()=>void,release!:()=>void
+  const requestStarted=new Promise<void>(resolve=>{started=resolve})
+  const held=new Promise<void>(resolve=>{release=resolve})
+  await page.route(endpoint,async route=>{
+    if(route.request().method()==='OPTIONS')return route.fulfill({status:204,headers:cors})
+    started()
+    await held
+    await route.fulfill({headers:cors,json:answer({description:'不要恢复旧方案',commands:[command]})}).catch(()=>{})
+  })
+  await open(page)
+  const before=await snapshot(page)
+  await submit(page)
+  await requestStarted
+  await expect(page.getByText('正在准备画图方案…',{exact:true})).toBeVisible()
+  await page.getByRole('button',{name:'关闭帮我画'}).click()
+  release()
+  await page.getByRole('button',{name:'帮我画',exact:true}).click()
+  await expect(page.getByRole('heading',{name:'帮我画'})).toBeVisible()
+  await expect(page.getByRole('button',{name:'应用到画布'})).toHaveCount(0)
+  await expect(page.getByRole('button',{name:'撤销',exact:true})).toBeDisabled()
+  expect(await snapshot(page)).toBe(before)
+})
+
+test('previous prompts and summaries are omitted when the scope is narrowed, even without an intervening edit',async({page})=>{
+  const requests:Array<{scope:{width:number};context:{previous?:unknown}}>=[]
+  await page.route(endpoint,async route=>{
+    if(route.request().method()==='OPTIONS')return route.fulfill({status:204,headers:cors})
+    requests.push(JSON.parse(route.request().postDataJSON().messages[1].content[1].text))
+    await route.fulfill({headers:cors,json:answer({description:'视口摘要标记',commands:[command]})})
+  })
+  await open(page,'只在这个较宽视口使用的指令')
+  await submit(page)
+  await page.getByRole('button',{name:'应用到画布'}).click()
+  await expect(page.getByText('已画到画布。可以一次撤销。')).toBeVisible()
+  const art=page.getByLabel('画布工具',{exact:true})
+  await art.focus()
+  await page.keyboard.press('s')
+  await drag(page,[30,30],[280,210])
+  await expect(page.getByRole('combobox',{name:'画图范围'})).toHaveValue('selection')
+  await page.getByLabel('想接着画什么？').fill('现在只在小框里画')
+  await submit(page)
+  await expect(page.getByRole('region',{name:'画图方案'})).toBeVisible()
+  expect(requests.length).toBe(2)
+  expect(requests[1].scope.width).toBeLessThan(requests[0].scope.width)
+  expect(requests[1].context.previous).toBeUndefined()
+})
+
+test('a new marquee invalidates a draft for the old selection even when no pixels changed',async({page})=>{
+  await page.route(endpoint,async route=>{
+    if(route.request().method()==='OPTIONS')return route.fulfill({status:204,headers:cors})
+    await route.fulfill({headers:cors,json:answer({description:'增加标记',commands:[command]})})
+  })
+  await open(page)
+  await page.getByLabel('画布工具',{exact:true}).focus()
+  await page.keyboard.press('s')
+  await drag(page,[30,30],[280,210])
+  await expect(page.getByRole('combobox',{name:'画图范围'})).toHaveValue('selection')
+  await submit(page)
+  await expect(page.getByRole('button',{name:'应用到画布'})).toBeVisible()
+  const before=await snapshot(page)
+  await drag(page,[390,220],[580,390])
+  await expect(page.getByRole('alert')).toHaveText('选区已变更。请重新发送。')
+  await expect(page.getByRole('button',{name:'应用到画布'})).toHaveCount(0)
+  expect(await snapshot(page)).toBe(before)
+})
+
+test('a large sparse scope is sent as a bounded image and an oversized paint batch is refused',async({page})=>{
+  await page.route(endpoint,async route=>{
+    if(route.request().method()==='OPTIONS')return route.fulfill({status:204,headers:cors})
+    const [image,details]=route.request().postDataJSON().messages[1].content
+    expect(JSON.parse(details.text).scope).toEqual({width:60000,height:40000})
+    const sizing=await page.evaluate(async url=>{
+      const shot=new Image()
+      shot.src=url
+      await shot.decode()
+      return {width:shot.width,height:shot.height}
+    },image.image_url.url)
+    expect(sizing).toEqual({width:960,height:640})
+    expect(image.image_url.url.length).toBeLessThan(1_200_000)
+    await route.fulfill({headers:cors,json:answer({description:'填一大片区域',commands:[command]})})
+  })
+  await open(page)
+  await page.getByText('文件',{exact:true}).click()
+  await page.getByRole('button',{name:/新建/}).click()
+  const dialog=page.getByRole('dialog')
+  await dialog.getByLabel('宽度').fill('60000')
+  await dialog.getByLabel('高度').fill('40000')
+  await dialog.getByRole('button',{name:/新建|确定/}).click()
+  await expect(dialog).toHaveCount(0)
+  await page.getByLabel('画布工具',{exact:true}).focus()
+  await page.keyboard.press('Control+a')
+  await expect(page.getByRole('combobox',{name:'画图范围'})).toHaveValue('selection')
+  const before=await snapshot(page)
+  await submit(page)
+  await expect(page.getByRole('alert')).toHaveText('未能预览方案。请缩小范围或把任务拆开。')
+  expect(await snapshot(page)).toBe(before)
+  await page.getByRole('button',{name:'撤销',exact:true}).click()
+  await expect(page.getByText('960 × 600 px',{exact:true})).toBeVisible()
+})
+
+test('changing the provider credentials invalidates a prepared drawing without applying it',async({page})=>{
+  await page.route(endpoint,async route=>{
+    if(route.request().method()==='OPTIONS')return route.fulfill({status:204,headers:cors})
+    await route.fulfill({headers:cors,json:answer({description:'已有草稿',commands:[command]})})
+  })
+  await open(page)
+  await submit(page)
+  await expect(page.getByRole('button',{name:'应用到画布'})).toBeVisible()
+  await page.getByRole('button',{name:'模型设置',exact:true}).click()
+  const dialog=page.getByRole('dialog',{name:'模型设置'})
+  await dialog.getByLabel('API Key',{exact:true}).fill('changed-fixture-key')
+  await dialog.getByRole('button',{name:'保存服务商'}).click()
+  await dialog.getByRole('button',{name:'关闭模型设置'}).click()
+  await expect(page.getByText('模型已更换。请重新发送。')).toBeVisible()
+  await expect(page.getByRole('button',{name:'应用到画布'})).toHaveCount(0)
+  await expect(page.getByRole('button',{name:'撤销',exact:true})).toBeDisabled()
+})

@@ -104,3 +104,6 @@ img,svg{display:block}
 .icon-action:focus-visible{background:var(--tint);color:var(--blue)}
 .icon-action:focus-visible::after{content:"";position:absolute;bottom:3px;left:50%;width:8px;height:2px;border-radius:1px;background:currentColor;transform:translateX(-50%)}
 @media(forced-colors:active){.icon-action:focus-visible{color:Highlight}.icon-action:focus-visible::after{background:Highlight;forced-color-adjust:none}}
+
+.drawing-button[aria-expanded="true"]{background:var(--tint);color:var(--blue)}
+@media(max-width:460px){.drawing-button span{display:none}.top-actions .drawing-button{padding:0 6px}}
