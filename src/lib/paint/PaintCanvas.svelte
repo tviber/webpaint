@@ -20,7 +20,7 @@
   let selection=$state<Rect|null>(null);
   let notes:Note[]=[];
   let previous:Frame[]=[], future:Frame[]=[];
-  let internal:HTMLCanvasElement|null=null;
+  let internal:{image:HTMLCanvasElement; inSystem:boolean}|null=null;
   let gesture:Gesture|null=null;
   let revision=0;
   let initialized=false;
@@ -157,7 +157,8 @@
   }
   function pointerDown(e:PointerEvent){
     if(e.button!==0||gesture)return;
-    e.preventDefault();const at=artPoint(e,tool==='select');
+    e.preventDefault();overlay.focus({preventScroll:true});
+    const at=artPoint(e,tool==='select');
     if(tool==='picker'){
       const rgb=context().getImageData(at.x,at.y,1,1).data.slice(0,3);
       onpick?.('#'+Array.from(rgb,n=>n.toString(16).padStart(2,'0')).join(''));return;
@@ -283,40 +284,50 @@
     if(!selection)return;
     const r=selection;operation(()=>{fillBackground(context(),r);forgetWithin(r);});
   }
-  async function systemCopy(c:HTMLCanvasElement){
-    if(!navigator.clipboard?.write||typeof ClipboardItem==='undefined')return;
-    try { await navigator.clipboard.write([new ClipboardItem({'image/png':encodeCanvas(c)})]); }
-    catch { /* In-app clipboard remains available. */ }
-  }
-  export async function copy(){
-    if(selection){internal=imageAt(selection);await systemCopy(internal);}
-  }
-  export async function cut(){
+  export async function copy(remove=false){
     if(!selection)return;
-    internal=imageAt(selection);deleteSelection();
-    await systemCopy(internal);
+    const entry={image:imageAt(selection),inSystem:false};
+    internal=entry;
+    if(remove)deleteSelection();
+    if(!navigator.clipboard?.write||typeof ClipboardItem==='undefined')return;
+    try {
+      await navigator.clipboard.write([new ClipboardItem({'image/png':encodeCanvas(entry.image)})]);
+      entry.inSystem=true;
+    } catch { /* Paste can still use the canvas copy. */ }
   }
-  function stamp(image:CanvasImageSource,w:number,h:number){
+  export function cut(){return copy(true);}
+  function stamp(image:CanvasImageSource,w:number,h:number,atOrigin=false){
     operation(()=>{
       const scale=Math.min(1,width/w,height/h),dw=Math.max(1,Math.round(w*scale)),dh=Math.max(1,Math.round(h*scale));
       const r={
-        x:limit(selection?.x??12,0,width-dw),y:limit(selection?.y??12,0,height-dh),
+        x:atOrigin?0:limit(selection?.x??12,0,width-dw),
+        y:atOrigin?0:limit(selection?.y??12,0,height-dh),
         width:dw,height:dh,
       };
       context().drawImage(image,r.x,r.y,dw,dh);forgetWithin(r);selection=r;
     });
   }
+  export function pasteLocal(onlyUnsynced=false){
+    if(!internal||(onlyUnsynced&&internal.inSystem))return false;
+    const {image}=internal;
+    stamp(image,image.width,image.height,true);
+    return true;
+  }
+  export async function pasteImage(file:Blob){
+    await decodeImage(file,bitmap=>stamp(bitmap,bitmap.width,bitmap.height,true));
+  }
   export async function paste(){
+    if(pasteLocal(true))return true;
     if(navigator.clipboard?.read){
       try {
         for(const item of await navigator.clipboard.read()){
           const type=item.types.find(t=>['image/png','image/jpeg','image/webp'].includes(t));
-          if(type){await importFile(await item.getType(type),true);return true;}
+          if(type){await pasteImage(await item.getType(type));return true;}
         }
+        return false;
       } catch { /* Use the in-app clipboard if permission was denied. */ }
     }
-    if(!internal)return false;
-    stamp(internal,internal.width,internal.height);return true;
+    return pasteLocal();
   }
   export function resize(w:number,h:number,scale=true){
     [w,h]=clampDimensions(w,h);if(w===width&&h===height)return;
@@ -350,18 +361,21 @@
       ctx.resetTransform();selection=null;notes=[];
     });
   }
-  export async function importFile(file:Blob,asLayer=false){
+  async function decodeImage(file:Blob,use:(bitmap:ImageBitmap)=>void){
     if(file.type && !/^image\/(png|jpeg|webp|bmp|gif|x-ms-bmp)$/.test(file.type.toLowerCase()))throw new Error('请选择 PNG、JPEG、WebP、BMP 或 GIF 图像');
     if(file.size>48*1024*1024)throw new Error('图像文件不能超过 48 MB');
     const bitmap=await createImageBitmap(file);
-    try {
+    try {use(bitmap);} finally {bitmap.close();}
+  }
+  export async function importFile(file:Blob,asLayer=false){
+    await decodeImage(file,bitmap=>{
       if(asLayer)stamp(bitmap,bitmap.width,bitmap.height);
       else operation(()=>{
         const ratio=Math.min(1,4096/Math.max(bitmap.width,bitmap.height));
         const [w,h]=clampDimensions(bitmap.width*ratio,bitmap.height*ratio);
         setSize(w,h);context().drawImage(bitmap,0,0,w,h);selection=null;notes=[];
       });
-    } finally {bitmap.close();}
+    });
   }
   export async function insertDiagram(file:Blob) {
     const diagram=await createImageBitmap(file);
@@ -413,7 +427,7 @@
 
 <div class="artboard" style:width={width*zoom+'px'} style:height={height*zoom+'px'}>
   <canvas class="illustration" bind:this={canvas} aria-label="画布内容" style:image-rendering={zoom>1?'pixelated':'auto'}></canvas>
-  <canvas class="input" bind:this={overlay} aria-label="画布工具"
+  <canvas class="input" bind:this={overlay} aria-label="画布工具" tabindex="0"
     style:cursor={tool==='text'?'text':tool==='select'&&selection?'move':'crosshair'}
     onpointerdown={pointerDown} onpointermove={pointerMove} onpointerup={pointerUp}
     onpointercancel={pointerCancel} onlostpointercapture={pointerCancel} oncontextmenu={(e)=>e.preventDefault()}
@@ -425,4 +439,5 @@
   canvas { position:absolute;inset:0;width:100%;height:100%;display:block; }
   .illustration { pointer-events:none; }
   .input { touch-action:none; }
+  .input:focus-visible { outline:2px solid #2859dd;outline-offset:2px; }
 </style>

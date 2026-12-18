@@ -173,9 +173,12 @@
     dismissDialog()
     requestAnimationFrame(fit)
   }
+  function textControl(target: EventTarget | null) {
+    return target instanceof HTMLElement &&
+      (target.matches('input,textarea,select') || target.isContentEditable)
+  }
   function keyboard(e: KeyboardEvent) {
-    const node = e.target as HTMLElement | null
-    if (showingDialog || node?.matches('input,textarea,select,[contenteditable]') || e.defaultPrevented) return
+    if (showingDialog || textControl(e.target) || e.defaultPrevented) return
     const key = e.key.toLowerCase()
     if (e.ctrlKey || e.metaKey) {
       if (key === 'z') { e.preventDefault(); if (e.shiftKey) paint?.redo(); else paint?.undo() }
@@ -183,7 +186,11 @@
       else if (key === 's') { e.preventDefault(); void exportFile() }
       else if (key === 'o') { e.preventDefault(); openFile() }
       else if (key === 'a' && !side) { e.preventDefault(); tool = 'select'; paint?.selectAll() }
-      else if ((key === 'c' || key === 'x') && info.selection && !side && !window.getSelection()?.toString()) { e.preventDefault(); void (key === 'x' ? paint?.cut() : paint?.copy()) }
+      else if (key === 'v' && !e.shiftKey && !e.altKey && !side && paint?.pasteLocal(true)) {
+        e.preventDefault()
+        tool = 'select'
+      }
+      else if ((key === 'c' || key === 'x') && info.selection && !side && (e.target instanceof HTMLCanvasElement || !window.getSelection()?.toString())) { e.preventDefault(); void (key === 'x' ? paint?.cut() : paint?.copy()) }
       return
     }
     if (e.altKey) return
@@ -196,12 +203,23 @@
     const next = toolGroups.flatMap(g => [...g.items]).find(item => item.shortcut && item.shortcut.toLowerCase() === key)
     if (next && !side) tool = next.id
   }
-  function onPaste(e: ClipboardEvent) {
-    const target = e.target as HTMLElement | null
-    if (target?.matches('input,textarea,[contenteditable]') || showingDialog || side) return
-    const file = [...(e.clipboardData?.files ?? [])].find(f => f.type.startsWith('image/'))
-    if (file) { e.preventDefault(); void importBlob(file, true) }
-    else if (!e.clipboardData?.getData('text/plain')) { e.preventDefault(); void paint?.paste() }
+  async function onPaste(e: ClipboardEvent) {
+    if (!paint || e.defaultPrevented || textControl(e.target) || showingDialog || side) return
+    const data = e.clipboardData
+    const file = [...(data?.files ?? [])].find(item => item.type.startsWith('image/'))
+      ?? [...(data?.items ?? [])].find(item => item.kind === 'file' && item.type.startsWith('image/'))?.getAsFile()
+    if (file) {
+      e.preventDefault()
+      try { await paint.pasteImage(file); tool = 'select' }
+      catch { notify('无法粘贴这张图片。') }
+    } else if (!data?.types.length && paint.pasteLocal()) {
+      e.preventDefault()
+      tool = 'select'
+    }
+  }
+  async function pasteFromToolbar() {
+    if (await paint?.paste()) tool = 'select'
+    else notify('剪贴板里没有可粘贴的图片。')
   }
   function shownTool() { return toolGroups.flatMap(g => [...g.items]).find(item => item.id === tool)?.label ?? '画笔' }
 </script>
@@ -265,7 +283,7 @@
           {#if group.label === '选区'}
             <ToolbarButton class="icon" aria-label="复制选区" title="复制选区" disabled={!info.selection} onclick={() => paint?.copy()}><Copy size={17}/></ToolbarButton>
             <ToolbarButton class="icon" aria-label="剪切选区" title="剪切选区" disabled={!info.selection} onclick={() => paint?.cut()}><Scissors size={17}/></ToolbarButton>
-            <ToolbarButton class="icon" aria-label="粘贴" title="粘贴" onclick={async () => { if (!(await paint?.paste())) notify('剪贴板里没有可粘贴的图片。') }}><Clipboard size={17}/></ToolbarButton>
+            <ToolbarButton class="icon" aria-label="粘贴" title="粘贴" onclick={pasteFromToolbar}><Clipboard size={17}/></ToolbarButton>
           {/if}
         </div>
         <span class="ribbon-caption">{group.label}</span>

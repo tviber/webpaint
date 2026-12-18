@@ -99,3 +99,75 @@ test('phone layout keeps editing and formalization controls reachable', async ({
   await expect(page.getByRole('heading',{name:'题卡'})).toBeVisible()
   if (process.env.WEBPAINT_SHOTS) await page.screenshot({path:process.env.WEBPAINT_SHOTS + '/webpaint-phone.png'})
 })
+
+async function canvasPatch(page: Page, x: number, y: number, width = 1, height = 1) {
+  return page.getByLabel('画布内容',{exact:true}).evaluate((canvas:HTMLCanvasElement, r) =>
+    Array.from(canvas.getContext('2d')!.getImageData(...r).data), [x,y,width,height] as const)
+}
+
+async function copyBrushPatch(page: Page, modifier: 'Control' | 'Meta') {
+  await drag(page,[.25,.25],[.255,.255])
+  await page.keyboard.press('s')
+  await drag(page,[.24,.23],[.27,.28])
+  const source = await canvasPatch(page,230,138,28,30)
+  expect(source.some(channel=>channel!==255)).toBe(true)
+  await page.keyboard.press(modifier+'+c')
+  return source
+}
+
+for (const modifier of ['Control','Meta'] as const) {
+  test(modifier+' copies selected pixels to canvas origin even when clipboard access is denied', async ({page}) => {
+    await page.addInitScript(() => {
+      const reject = () => Promise.reject(new DOMException('Test denial','NotAllowedError'))
+      Object.defineProperty(navigator,'clipboard',{value:{write:reject,read:reject}})
+    })
+    await page.goto('/')
+    const source = await copyBrushPatch(page,modifier)
+    const blank = await canvasPatch(page,0,0,28,30)
+    expect(blank.every(channel=>channel===255)).toBe(true)
+    await page.keyboard.press(modifier+'+v')
+    expect(await canvasPatch(page,0,0,28,30)).toEqual(source)
+    expect(await canvasPatch(page,230,138,28,30)).toEqual(source)
+    await page.keyboard.press(modifier+'+z')
+    expect(await canvasPatch(page,0,0,28,30)).toEqual(blank)
+    expect(await canvasPatch(page,230,138,28,30)).toEqual(source)
+    await page.getByRole('button',{name:'粘贴',exact:true}).click()
+    expect(await canvasPatch(page,0,0,28,30)).toEqual(source)
+
+    // The pasted area is selected at the origin, not at the old selection.
+    await page.keyboard.press('Delete')
+    expect(await canvasPatch(page,0,0,28,30)).toEqual(blank)
+    expect(await canvasPatch(page,230,138,28,30)).toEqual(source)
+  })
+}
+
+test('native clipboard uses its latest image and leaves text inputs alone', async ({page, context}) => {
+  await context.grantPermissions(['clipboard-read','clipboard-write'])
+  await page.goto('/')
+  const source = await copyBrushPatch(page,'Control')
+  await expect.poll(() => page.evaluate(async () => (await navigator.clipboard.read()).some(item=>item.types.includes('image/png')))).toBe(true)
+  await page.keyboard.press('Control+v')
+  await expect.poll(() => canvasPatch(page,0,0,28,30)).toEqual(source)
+  await page.keyboard.press('Control+z')
+
+  await page.evaluate(async () => {
+    const image=document.createElement('canvas')
+    image.width=image.height=8
+    const ctx=image.getContext('2d')!
+    ctx.fillStyle='#ca304a'
+    ctx.fillRect(0,0,8,8)
+    await navigator.clipboard.write([new ClipboardItem({'image/png':new Promise<Blob>(resolve=>image.toBlob(blob=>resolve(blob!)))})])
+  })
+  await page.keyboard.press('Control+v')
+  await expect.poll(() => canvasPatch(page,0,0)).toEqual([202,48,74,255])
+  expect(await canvasPatch(page,8,8)).toEqual([255,255,255,255])
+
+  await page.evaluate(() => navigator.clipboard.writeText('native text'))
+  await page.keyboard.press('t')
+  await drag(page,[.6,.65],[.6,.65])
+  const field = page.getByRole('dialog').getByRole('textbox')
+  await field.focus()
+  await page.keyboard.press('Control+v')
+  await expect(field).toHaveValue('native text')
+  expect(await canvasPatch(page,0,0)).toEqual([202,48,74,255])
+})

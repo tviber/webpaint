@@ -13,6 +13,8 @@ export interface PaintApi {
   copy(): Promise<void>;
   cut(): Promise<void>;
   paste(): Promise<boolean>;
+  pasteLocal(onlyUnsynced?: boolean): boolean;
+  pasteImage(file: Blob): Promise<void>;
   resize(width: number,height: number,scale?: boolean): void;
   rotate(degrees: 90 | -90 | 180): void;
   flip(axis: 'horizontal' | 'vertical'): void;
